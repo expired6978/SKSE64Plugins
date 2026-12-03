@@ -174,11 +174,11 @@ RE::BGSHeadPart * GetHeadPartByName(std::string & headPartName)
 	if (dataHandler)
 	{
 		auto& headParts = dataHandler->GetFormArray(RE::FormType::HeadPart);
+		RE::BSFixedString partName(headPartName.c_str());
 		for (std::uint32_t i = 0; i < headParts.size(); i++)
 		{
 			RE::BGSHeadPart * headPart = headParts[i] ? headParts[i]->As<RE::BGSHeadPart>() : nullptr;
 			if (headPart) {
-				RE::BSFixedString partName(headPartName.c_str());
 				if (headPart->formEditorID == partName) {
 					return headPart;
 				}
