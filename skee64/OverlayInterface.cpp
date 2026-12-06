@@ -268,6 +268,9 @@ void OverlayInterface::InstallOverlay(const char * nodeName, const char * path, 
 
 void OverlayInterface::ResetOverlay(const char * nodeName, RE::TESObjectREFR * refr, RE::BSGeometry * source, RE::NiNode * destination, RE::BGSTextureSet * textureSet, bool resetDiffuse)
 {
+	if (!destination)
+		return;
+
 	RE::NiNode* rootNode = nullptr;
 	RE::BSGeometry* foundGeometry = nullptr;
 
@@ -503,6 +506,9 @@ void SKSETaskInstallOverlay::Run()
 				{
 					VisitArmorAddon(actor, armor, foundAddon, [&](bool isFirstPerson, RE::NiNode* skeleton, RE::NiAVObject* armorNode)
 					{
+						if (!skeleton)
+							return;
+
 						RE::BSGeometry* firstSkin = GetFirstShaderType(armorNode, static_cast<std::uint32_t>(RE::BSShaderMaterial::Feature::kFaceGenRGBTint));
 						if (firstSkin)
 						{
@@ -1048,6 +1054,16 @@ void SKSETaskUpdateOverlays::Run()
 		RE::TESObjectREFR* reference = form ? form->As<RE::TESObjectREFR>() : nullptr;
 		if (reference && g_overlayInterface.HasOverlays(reference))
 		{
+			if (!reference->Get3D()) {
+				auto* actor = reference->As<RE::Actor>();
+				if (actor && actor->GetBiped1(false).get() && m_retries < 1000) {
+					const auto formId = m_formId;
+					const auto retries = m_retries + 1;
+					g_task->AddUITask([formId, retries] { SKEE_AddTask(g_task, new SKSETaskUpdateOverlays(formId, retries)); });
+				}
+				return;
+			}
+
 			// Body
 			for (std::uint32_t i = 0; i < g_numBodyOverlays; i++)
 			{
@@ -1118,6 +1134,12 @@ void SKSETaskUpdateOverlays::Dispose()
 SKSETaskUpdateOverlays::SKSETaskUpdateOverlays(RE::TESObjectREFR* refr)
 {
 	m_formId = refr->formID;
+}
+
+SKSETaskUpdateOverlays::SKSETaskUpdateOverlays(std::uint32_t formId, std::uint32_t retries)
+{
+	m_formId = formId;
+	m_retries = retries;
 }
 
 void SKSETaskRemoveOverlays::Run()
