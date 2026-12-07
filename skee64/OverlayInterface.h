@@ -130,9 +130,11 @@ public:
 	virtual void Dispose();
 
 	SKSETaskUpdateOverlays(RE::TESObjectREFR* refr);
+	SKSETaskUpdateOverlays(std::uint32_t formId, std::uint32_t retries);
 	
 private:
 	std::uint32_t	m_formId;
+	std::uint32_t	m_retries = 0;
 };
 
 class SKSETaskRemoveOverlays : public SKSE::Impl::TaskDelegate
