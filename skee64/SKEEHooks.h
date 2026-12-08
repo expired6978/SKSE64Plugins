@@ -14,6 +14,7 @@ namespace RE
 {
 	class Actor;
 	class BGSHeadPart;
+	class BGSTextureSet;
 	class BSFaceGenManager;
 	class BSFaceGenModel;
 	class BSFaceGenNiNode;
@@ -142,9 +143,9 @@ namespace SKEE
 		func(a_this, a_other);
 	}
 
-	inline std::uint32_t SetNiGeometryTexture(RE::TaskQueueInterface* a_this, RE::NiAVObject* a_geometry, RE::BSTextureSet* a_textureSet)
+	inline std::uint32_t SetNiGeometryTexture(RE::TaskQueueInterface* a_this, RE::NiAVObject* a_geometry, RE::BGSTextureSet* a_textureSet)
 	{
-		static REL::Relocation<std::uint32_t (*)(RE::TaskQueueInterface*, RE::NiAVObject*, RE::BSTextureSet*)> func{ REL::RelocationID(0, kID_SetNiGeometryTexture) };
+		static REL::Relocation<std::uint32_t (*)(RE::TaskQueueInterface*, RE::NiAVObject*, RE::BGSTextureSet*)> func{ REL::RelocationID(0, kID_SetNiGeometryTexture) };
 		return func(a_this, a_geometry, a_textureSet);
 	}
 
