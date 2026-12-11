@@ -309,7 +309,9 @@ public:
 	virtual float GetMorphValueByName(TESNPC* npc, const SKEEFixedString & name);
 	virtual void SetMorphValue(TESNPC* npc, const SKEEFixedString & name, float value);
 
-	void SetMorph(TESNPC * npc, BSFaceGenNiNode * faceNode, const SKEEFixedString & name, float relative);
+	// updateNormals = false: the caller queues one SKSETaskApplyMorphNormals itself after a batch of morphs
+	// (ApplyMorphs). Every such task recomputes the normals of all face geometries from their final positions.
+	void SetMorph(TESNPC * npc, BSFaceGenNiNode * faceNode, const SKEEFixedString & name, float relative, bool updateNormals = true);
 
 	void ApplyMorph(TESNPC * npc, BGSHeadPart * headPart, BSFaceGenNiNode * faceNode);
 	void ApplyMorphs(TESNPC * npc, BSFaceGenNiNode * faceNode);
