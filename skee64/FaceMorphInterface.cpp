@@ -1223,7 +1223,7 @@ void FaceMorphInterface::ApplyMorphs(TESNPC * npc, BSFaceGenNiNode * faceNode)
 #ifdef _DEBUG_MORPH
 					_DMESSAGE("Applying Full Preset %s value %f to all parts", morphName.c_str(), it->second);
 #endif
-					SetMorph(npc, faceNode, morphName, 1.0);
+					SetMorph(npc, faceNode, morphName, 1.0, false);
 				}
 			} else {
 				auto morphName = slider->lowerBound;
@@ -1237,25 +1237,27 @@ void FaceMorphInterface::ApplyMorphs(TESNPC * npc, BSFaceGenNiNode * faceNode)
 					UInt32 count = (UInt32)relative;
 					float difference = relative - count;
 					for(UInt32 i = 0; i < count; i++)
-						SetMorph(npc, faceNode, morphName, 1.0);
+						SetMorph(npc, faceNode, morphName, 1.0, false);
 					relative = difference;
 				}
 
 #ifdef _DEBUG_MORPH
 				_DMESSAGE("Applying Full Slider %s value %f to all parts", morphName.c_str(), it->second);
 #endif
-				SetMorph(npc, faceNode, morphName, relative);
+				SetMorph(npc, faceNode, morphName, relative, false);
 			}
 		}
 	}
 
+	// One pass for the whole batch: the task reads the final vertex positions, so the tasks SetMorph
+	// used to queue above (one per slider value) all wrote the same normals as this one.
 	if (g_enableFaceNormalRecalculate)
 	{
 		g_task->AddTask(new SKSETaskApplyMorphNormals(faceNode));
 	}
 }
 
-void FaceMorphInterface::SetMorph(TESNPC * npc, BSFaceGenNiNode * faceNode, const SKEEFixedString & name, float relative)
+void FaceMorphInterface::SetMorph(TESNPC * npc, BSFaceGenNiNode * faceNode, const SKEEFixedString & name, float relative, bool updateNormals)
 {
 #ifdef _DEBUG_MORPH
 	_DMESSAGE("Applying Morph %s to all parts", name);
@@ -1263,7 +1265,7 @@ void FaceMorphInterface::SetMorph(TESNPC * npc, BSFaceGenNiNode * faceNode, cons
 	BSFixedString morphName(name.c_str());
 	FaceGenApplyMorph(FaceGen::GetSingleton(), faceNode, npc, &morphName, relative);
 
-	if (g_enableFaceNormalRecalculate)
+	if (updateNormals && g_enableFaceNormalRecalculate)
 	{
 		g_task->AddTask(new SKSETaskApplyMorphNormals(faceNode, false));
 	}
