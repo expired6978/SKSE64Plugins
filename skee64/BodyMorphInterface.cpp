@@ -39,10 +39,12 @@
 #include "RE/RTTI.h"
 
 #include "Morpher.h"
+#include "BodyMorphEventInterface.h"
 #include <cstdint>
 
 extern ActorUpdateManager				g_actorUpdateManager;
 extern BodyMorphInterface				g_bodyMorphInterface;
+extern BodyMorphEventInterface			g_bodyMorphEventInterface;
 extern OverlayInterface					g_overlayInterface;
 extern StringTable						g_stringTable;
 extern bool								g_parallelMorphing;
@@ -155,8 +157,15 @@ void BodyMorphInterface::Revert()
 
 void BodyMorphInterface::Impl_SetMorph(RE::TESObjectREFR * actor, SKEEFixedString morphName, SKEEFixedString morphKey, float relative)
 {
-	std::lock_guard locker(actorMorphs.m_lock);
-	actorMorphs.m_data[actor->formID][g_stringTable.GetString(morphName)][g_stringTable.GetString(morphKey)] = relative;
+	bool changed = false;
+	{
+		std::lock_guard locker(actorMorphs.m_lock);
+		auto [kit, added] = actorMorphs.m_data[actor->formID][g_stringTable.GetString(morphName)].try_emplace(g_stringTable.GetString(morphKey), relative);
+		changed = added || kit->second != relative;
+		kit->second = relative;
+	}
+	if (changed)
+		g_bodyMorphEventInterface.NotifyChange(actor, IBodyMorphEventInterface::kMorphChange_Set, morphName.c_str(), morphKey.c_str(), relative);
 }
 
 float BodyMorphInterface::Impl_GetMorph(RE::TESObjectREFR * actor, SKEEFixedString morphName, SKEEFixedString morphKey)
@@ -181,20 +190,26 @@ float BodyMorphInterface::Impl_GetMorph(RE::TESObjectREFR * actor, SKEEFixedStri
 
 void BodyMorphInterface::Impl_ClearMorph(RE::TESObjectREFR * actor, SKEEFixedString morphName, SKEEFixedString morphKey)
 {
-	std::lock_guard locker(actorMorphs.m_lock);
-	auto it = actorMorphs.m_data.find(actor->formID);
-	if (it != actorMorphs.m_data.end())
+	bool changed = false;
 	{
-		auto mit = it->second.find(g_stringTable.GetString(morphName));
-		if (mit != it->second.end())
+		std::lock_guard locker(actorMorphs.m_lock);
+		auto it = actorMorphs.m_data.find(actor->formID);
+		if (it != actorMorphs.m_data.end())
 		{
-			auto kit = mit->second.find(g_stringTable.GetString(morphKey));
-			if (kit != mit->second.end())
+			auto mit = it->second.find(g_stringTable.GetString(morphName));
+			if (mit != it->second.end())
 			{
-				mit->second.erase(kit);
+				auto kit = mit->second.find(g_stringTable.GetString(morphKey));
+				if (kit != mit->second.end())
+				{
+					mit->second.erase(kit);
+					changed = true;
+				}
 			}
 		}
 	}
+	if (changed)
+		g_bodyMorphEventInterface.NotifyChange(actor, IBodyMorphEventInterface::kMorphChange_Clear, morphName.c_str(), morphKey.c_str(), 0.0f);
 }
 
 bool BodyMorphInterface::Impl_HasBodyMorph(RE::TESObjectREFR * actor, SKEEFixedString morphName, SKEEFixedString morphKey)
@@ -270,19 +285,25 @@ bool BodyMorphInterface::Impl_HasBodyMorphKey(RE::TESObjectREFR * actor, SKEEFix
 
 void BodyMorphInterface::Impl_ClearBodyMorphKeys(RE::TESObjectREFR * actor, SKEEFixedString morphKey)
 {
-	std::lock_guard locker(actorMorphs.m_lock);
-	auto it = actorMorphs.m_data.find(actor->formID);
-	if (it != actorMorphs.m_data.end())
+	bool changed = false;
 	{
-		for (auto& mit : it->second)
+		std::lock_guard locker(actorMorphs.m_lock);
+		auto it = actorMorphs.m_data.find(actor->formID);
+		if (it != actorMorphs.m_data.end())
 		{
-			auto kit = mit.second.find(g_stringTable.GetString(morphKey));
-			if (kit != mit.second.end())
+			for (auto& mit : it->second)
 			{
-				mit.second.erase(kit);
+				auto kit = mit.second.find(g_stringTable.GetString(morphKey));
+				if (kit != mit.second.end())
+				{
+					mit.second.erase(kit);
+					changed = true;
+				}
 			}
 		}
 	}
+	if (changed)
+		g_bodyMorphEventInterface.NotifyChange(actor, IBodyMorphEventInterface::kMorphChange_ClearKey, nullptr, morphKey.c_str(), 0.0f);
 }
 
 bool BodyMorphInterface::Impl_HasBodyMorphName(RE::TESObjectREFR * actor, SKEEFixedString morphName)
@@ -303,26 +324,38 @@ bool BodyMorphInterface::Impl_HasBodyMorphName(RE::TESObjectREFR * actor, SKEEFi
 
 void BodyMorphInterface::Impl_ClearBodyMorphNames(RE::TESObjectREFR * actor, SKEEFixedString morphName)
 {
-	std::lock_guard locker(actorMorphs.m_lock);
-	auto it = actorMorphs.m_data.find(actor->formID);
-	if (it != actorMorphs.m_data.end())
+	bool changed = false;
 	{
-		auto mit = it->second.find(g_stringTable.GetString(morphName));
-		if (mit != it->second.end())
+		std::lock_guard locker(actorMorphs.m_lock);
+		auto it = actorMorphs.m_data.find(actor->formID);
+		if (it != actorMorphs.m_data.end())
 		{
-			mit->second.clear();
+			auto mit = it->second.find(g_stringTable.GetString(morphName));
+			if (mit != it->second.end())
+			{
+				changed = !mit->second.empty();
+				mit->second.clear();
+			}
 		}
 	}
+	if (changed)
+		g_bodyMorphEventInterface.NotifyChange(actor, IBodyMorphEventInterface::kMorphChange_ClearName, morphName.c_str(), nullptr, 0.0f);
 }
 
 void BodyMorphInterface::Impl_ClearMorphs(RE::TESObjectREFR * actor)
 {
-	std::lock_guard locker(actorMorphs.m_lock);
-	auto it = actorMorphs.m_data.find(actor->formID);
-	if(it != actorMorphs.m_data.end())
+	bool changed = false;
 	{
-		actorMorphs.m_data.erase(it);
+		std::lock_guard locker(actorMorphs.m_lock);
+		auto it = actorMorphs.m_data.find(actor->formID);
+		if(it != actorMorphs.m_data.end())
+		{
+			actorMorphs.m_data.erase(it);
+			changed = true;
+		}
 	}
+	if (changed)
+		g_bodyMorphEventInterface.NotifyChange(actor, IBodyMorphEventInterface::kMorphChange_ClearAll, nullptr, nullptr, 0.0f);
 }
 
 bool BodyMorphInterface::Impl_HasMorphs(RE::TESObjectREFR * actor)
@@ -1124,6 +1157,7 @@ void BodyMorphInterface::Impl_ApplyBodyMorphs(RE::TESObjectREFR * refr, bool def
 	{
 		morphCache.UpdateMorphs(refr, deferUpdate);
 	}
+	g_bodyMorphEventInterface.NotifyUpdate(refr);
 }
 
 NIOVTaskUpdateModelWeight::NIOVTaskUpdateModelWeight(RE::Actor * actor)

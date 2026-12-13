@@ -42,6 +42,7 @@
 #include "OverrideInterface.h"
 #include "OverlayInterface.h"
 #include "BodyMorphInterface.h"
+#include "BodyMorphEventInterface.h"
 #include "ItemDataInterface.h"
 #include "TintMaskInterface.h"
 #include "NiTransformInterface.h"
@@ -104,6 +105,7 @@ OverrideInterface			g_overrideInterface;
 TintMaskInterface			g_tintMaskInterface;
 OverlayInterface			g_overlayInterface;
 BodyMorphInterface			g_bodyMorphInterface;
+BodyMorphEventInterface		g_bodyMorphEventInterface;
 ItemDataInterface			g_itemDataInterface;
 NiTransformInterface		g_transformInterface;
 FaceMorphInterface			g_morphInterface;
@@ -907,6 +909,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_intfc)
 	g_interfaceMap.AddInterface("Overlay", &g_overlayInterface);
 	g_interfaceMap.AddInterface("NiTransform", &g_transformInterface);
 	g_interfaceMap.AddInterface("BodyMorph", &g_bodyMorphInterface);
+	g_interfaceMap.AddInterface("BodyMorphEvents", &g_bodyMorphEventInterface);
 	g_interfaceMap.AddInterface("ItemData", &g_itemDataInterface);
 	g_interfaceMap.AddInterface("TintMask", &g_tintMaskInterface);
 	g_interfaceMap.AddInterface("FaceMorph", &g_morphInterface);

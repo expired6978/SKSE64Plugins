@@ -139,6 +139,44 @@ public:
 	virtual void AddMorphShapeCallback(MorphShapeCallback cb, skee_u64 order = 0) = 0;
 };
 
+// Interface map name "BodyMorphEvents". Tells plugins when body morph values change or a body morph update runs,
+// whoever made the change: IBodyMorphInterface, NiOverride scripts, presets, BodyGen or console commands.
+// Only C types cross this interface (no std types), so plugins built with any compiler or runtime can use it.
+class IBodyMorphEventInterface : public IPluginInterface
+{
+public:
+	enum
+	{
+		kPluginVersion1 = 1,
+		kCurrentPluginVersion = kPluginVersion1,
+	};
+
+	// Values of MorphChangeCallback's change
+	enum
+	{
+		kMorphChange_Set = 0,    // morphName, morphKey, value: a value was added or changed
+		kMorphChange_Clear,      // morphName, morphKey: a value was removed
+		kMorphChange_ClearName,  // morphName: all values of this morph were removed
+		kMorphChange_ClearKey,   // morphKey: the values of this key were removed from all morphs
+		kMorphChange_ClearAll    // all values of the reference were removed
+	};
+
+	// Called after the change is stored and only if something changed, on the thread that made the change,
+	// with no lock of SKEE held (the callback can call IBodyMorphInterface). Names and keys the change doesn't
+	// have are nullptr, value is 0 for removals; the strings are valid only during the call. Not called when a save
+	// is loaded or reverted.
+	typedef void (*MorphChangeCallback)(RE::TESObjectREFR* refr, skee_u32 change, const char* morphName, const char* morphKey, float value);
+	// Called after IBodyMorphInterface::ApplyBodyMorphs updated the meshes of the reference, which is also where
+	// UpdateModelWeight's update runs. Also called when body morphs are turned off in SKEE's INI (nothing updated).
+	typedef void (*MorphUpdateCallback)(RE::TESObjectREFR* refr);
+
+	// Register returns false if a callback is already registered under the key, Unregister if none is
+	virtual bool RegisterMorphChangeCallback(const char* key, MorphChangeCallback cb) = 0;
+	virtual bool UnregisterMorphChangeCallback(const char* key) = 0;
+	virtual bool RegisterMorphUpdateCallback(const char* key, MorphUpdateCallback cb) = 0;
+	virtual bool UnregisterMorphUpdateCallback(const char* key) = 0;
+};
+
 class INiTransformInterface : public IPluginInterface
 {
 public:

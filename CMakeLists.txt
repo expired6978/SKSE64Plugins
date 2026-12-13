@@ -69,6 +69,7 @@ set(SKEE_SOURCES
     skee64/ActorArmorTangentUpdater.cpp
     skee64/ActorUpdateManager.cpp
     skee64/AttachmentInterface.cpp
+    skee64/BodyMorphEventInterface.cpp
     skee64/BodyMorphInterface.cpp
     skee64/CommandInterface.cpp
     skee64/FaceMorphInterface.cpp
