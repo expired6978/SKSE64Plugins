@@ -2064,7 +2064,7 @@ bool NodeRegistrationMapHolder::Load(SKSE::SerializationInterface * intfc, std::
 		return true;
 	}
 
-	RE::TESForm* form = RE::TESForm::LookupByID(formId);
+	RE::TESForm* form = RE::TESForm::LookupByID(newFormId);
 	if (!form) {
 		SKSE::log::warn("{} - Discarding node overrides for (%08llX) form is invalid", __FUNCTION__, newFormId);
 		*outHandle = 0;
@@ -2161,7 +2161,7 @@ bool ActorRegistrationMapHolder::Load(SKSE::SerializationInterface* intfc, std::
 	}
 
 	// Invalid handle
-	RE::TESForm* form = RE::TESForm::LookupByID(formId);
+	RE::TESForm* form = RE::TESForm::LookupByID(newFormId);
 	if (!form || (form->IsNot(RE::FormType::Reference) && form->IsNot(RE::FormType::ActorCharacter)))
 	{
 		*outHandle = 0;
@@ -2233,7 +2233,7 @@ bool WeaponRegistrationMapHolder::Load(SKSE::SerializationInterface* intfc, std:
 	}
 
 	// Invalid handle
-	RE::TESForm* form = RE::TESForm::LookupByID(formId);
+	RE::TESForm* form = RE::TESForm::LookupByID(newFormId);
 	if (!form || (form->IsNot(RE::FormType::Reference) && form->IsNot(RE::FormType::ActorCharacter))) {
 		*outHandle = 0;
 		return true;
@@ -2304,7 +2304,7 @@ bool SkinRegistrationMapHolder::Load(SKSE::SerializationInterface* intfc, std::u
 	}
 
 	// Invalid handle
-	RE::TESForm* form = RE::TESForm::LookupByID(formId);
+	RE::TESForm* form = RE::TESForm::LookupByID(newFormId);
 	if (!form || form->IsNot(RE::FormType::ActorCharacter)) {
 		*outHandle = 0;
 		return true;
