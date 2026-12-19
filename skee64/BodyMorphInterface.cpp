@@ -13,6 +13,8 @@
 #include "NifUtils.h"
 
 #include <algorithm>
+#include <bit>
+#include <optional>
 #include <string>
 #include <limits>
 #include <cctype>
@@ -35,6 +37,7 @@
 #include "RE/N/NiSkinInstance.h"
 #include "RE/N/NiSkinPartition.h"
 #include "RE/N/NiExtraData.h"
+#include "RE/N/NiBinaryExtraData.h"
 #include "RE/N/NiStringExtraData.h"
 #include "RE/RTTI.h"
 
@@ -505,112 +508,295 @@ void BodyMorphMap::ForEachMorph(std::function<void(const SKEEFixedString&, const
 
 
 
+namespace
+{
+	using SKEE::BodyMorphDispatch::SnapshotBinding;
+	using SKEE::BodyMorphDispatch::SnapshotMatches;
+	using SKEE::BodyMorphDispatch::SnapshotRecord;
+	using SKEE::BodyMorphDispatch::UploadSizeMatches;
+
+	constexpr auto kShapeBindingKey = "SKEE_BODY_MORPH_LAYOUT_V2";
+	// Protect snapshot and partition identity. The upload takes the renderer
+	// lock first. Morph callbacks run outside this lock.
+	std::mutex g_bodyMorphSnapshotMutex;
+
+	bool HasValidExtraData(RE::NiAVObject& object)
+	{
+		const auto count = object.GetExtraDataSize();
+		const auto* entries = object.extra;
+		return count <= object.maxSize && (!count ||
+			(entries && std::none_of(entries, entries + count, [](auto* entry) { return !entry; })));
+	}
+
+	bool HasBodyMorphVertexData(RE::NiSkinPartition& skinPartition)
+	{
+		if (skinPartition.vertexCount == 0 ||
+			skinPartition.vertexCount > (std::numeric_limits<std::uint16_t>::max)() ||
+			skinPartition.numPartitions == 0 ||
+			skinPartition.numPartitions > skinPartition.partitions.size()) {
+			return false;
+		}
+
+		auto& first = skinPartition.partitions[0];
+		const auto stride = first.vertexDesc.GetSize();
+		if (stride == 0 || !first.buffData) {
+			return false;
+		}
+		const auto descriptor = std::bit_cast<std::uint64_t>(first.buffData->vertexDesc);
+
+		for (std::uint32_t i = 0; i < skinPartition.numPartitions; ++i) {
+			auto& partition = skinPartition.partitions[i];
+			const auto* buffer = partition.buffData;
+			if (!buffer || !buffer->rawVertexData || !buffer->vertexBuffer ||
+				partition.vertexDesc.GetSize() != stride ||
+				std::bit_cast<std::uint64_t>(buffer->vertexDesc) != descriptor) {
+				return false;
+			}
+		}
+
+		return first.buffData->vertexDesc.GetSize() == stride;
+	}
+
+	SnapshotBinding DescribeShape(RE::BSGeometry* geometry, RE::NiSkinInstance* skin, RE::NiSkinPartition* partition)
+	{
+		auto& first = partition->partitions[0];
+		return {
+			reinterpret_cast<std::uintptr_t>(geometry),
+			reinterpret_cast<std::uintptr_t>(skin),
+			reinterpret_cast<std::uintptr_t>(partition),
+			std::bit_cast<std::uint64_t>(first.buffData->vertexDesc),
+			partition->vertexCount,
+			partition->numPartitions,
+			partition->vertexCount * first.vertexDesc.GetSize(),
+		};
+	}
+
+	std::optional<SnapshotRecord> ReadShapeBinding(const RE::NiBinaryExtraData* binding)
+	{
+		if (!binding || !binding->data || binding->size != sizeof(SnapshotRecord)) {
+			return std::nullopt;
+		}
+		SnapshotRecord value;
+		memcpy(&value, binding->data, sizeof(value));
+		return value;
+	}
+
+	struct VertexUpload
+	{
+		REX::W32::ID3D11Buffer* buffer;
+		const std::uint8_t* data;
+		REX::W32::D3D11_BUFFER_DESC desc;
+	};
+
+	bool GetVertexUploads(RE::NiSkinPartition& partition, std::uint32_t vertexBytes, std::vector<VertexUpload>& uploads)
+	{
+		using namespace REX::W32;
+		for (std::uint32_t p = 0; p < partition.numPartitions; ++p) {
+			const auto* shape = partition.partitions[p].buffData;
+			auto* buffer = shape->vertexBuffer;
+			if (std::any_of(uploads.begin(), uploads.end(), [buffer](const auto& upload) {
+				return upload.buffer == buffer;
+			})) {
+				continue;
+			}
+			D3D11_BUFFER_DESC desc{};
+			buffer->GetDesc(&desc);
+			const bool writable = desc.usage == D3D11_USAGE_DEFAULT ||
+				(desc.usage == D3D11_USAGE_DYNAMIC && (desc.cpuAccessFlags & D3D11_CPU_ACCESS_WRITE));
+			if (!UploadSizeMatches(vertexBytes, desc.byteWidth) || !writable ||
+				!(desc.bindFlags & D3D11_BIND_VERTEX_BUFFER) || desc.miscFlags || desc.structureByteStride) {
+				return false;
+			}
+			uploads.push_back({ buffer, shape->rawVertexData, desc });
+		}
+		return true;
+	}
+
+	bool UploadVertices(REX::W32::ID3D11DeviceContext& context, const VertexUpload& upload, std::uint32_t vertexBytes)
+	{
+		using namespace REX::W32;
+		if (upload.desc.usage == D3D11_USAGE_DEFAULT) {
+			context.UpdateSubresource(upload.buffer, 0, nullptr, upload.data, vertexBytes, 0);
+			return true;
+		}
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		if (context.Map(upload.buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped) < 0) {
+			return false;
+		}
+		if (mapped.data) {
+			memcpy(mapped.data, upload.data, vertexBytes);
+		}
+		context.Unmap(upload.buffer, 0);
+		return mapped.data != nullptr;
+	}
+
+	void ReplaceVertexBuffer(RE::NiSkinPartition& partition, REX::W32::ID3D11Buffer* original,
+		REX::W32::ID3D11Buffer& replacement)
+	{
+		for (std::uint32_t p = 0; p < partition.numPartitions; ++p) {
+			auto& target = partition.partitions[p].buffData->vertexBuffer;
+			if ((!original || target == original) && target != &replacement) {
+				replacement.AddRef();
+				target->Release();
+				target = &replacement;
+			}
+		}
+	}
+
+	bool StageVertexBuffers(REX::W32::ID3D11Device& device, RE::NiSkinPartition& partition,
+		const std::vector<VertexUpload>& uploads, bool copyGPU)
+	{
+		using namespace REX::W32;
+		std::vector<ComPtr<ID3D11Buffer>> replacements(uploads.size());
+		std::size_t next = 0;
+		return SKEE::BodyMorphDispatch::StageThenPublish(uploads,
+			[&](const VertexUpload& upload) {
+				D3D11_SUBRESOURCE_DATA data{};
+				data.sysMem = copyGPU ? uploads.front().data : upload.data;
+				data.sysMemPitch = upload.desc.byteWidth;
+				auto& replacement = replacements[next++];
+				return device.CreateBuffer(&upload.desc, &data, replacement.ReleaseAndGetAddressOf()) >= 0 &&
+					replacement.Get();
+			},
+			[&]() {
+				for (std::size_t i = 0; i < replacements.size(); ++i) {
+					ReplaceVertexBuffer(partition, uploads[i].buffer, *replacements[i].Get());
+				}
+			});
+	}
+
+}
+
 std::vector<NIOVTaskUpdateSkinPartition*> MorphFileCache::ApplyMorph(RE::TESObjectREFR * refr, RE::NiAVObject * rootNode, bool isAttaching, const std::pair<SKEEFixedString, BodyMorphMap> & bodyMorph)
 {
 	std::vector<NIOVTaskUpdateSkinPartition*> partitionUpdates;
 	auto execMorphUpdate = [&](RE::NiPointer<RE::BSGeometry> bodyGeometry)
 	{
 		RE::NiPointer<RE::NiSkinInstance> skinInstance = bodyGeometry->skinInstance;
-		if (skinInstance) {
-			RE::NiPointer<RE::NiSkinPartition> skinPartition = skinInstance->skinPartition;
-			if (skinPartition) {
-				// Undo morphs on the old shape
-				RE::NiPointer<RE::NiBinaryExtraData> bodyData{netimmerse_cast<RE::NiBinaryExtraData*>(bodyGeometry->GetExtraData("SHAPEDATA"))};
+		if (!skinInstance) {
+			return;
+		}
 
-				bool existingMorphs = !isAttaching && bodyData;
+		RE::NiPointer<RE::NiSkinPartition> skinPartition;
+		RE::NiPointer<RE::NiBinaryExtraData> bodyData;
+		RE::NiPointer<RE::NiBinaryExtraData> binding;
+		SnapshotBinding sourceLayout;
+		std::uint64_t request{};
+		const bool hasMorphs = bodyMorph.second.HasMorphs(refr);
+		{
+			std::lock_guard snapshotLock(g_bodyMorphSnapshotMutex);
+			skinPartition = skinInstance->skinPartition;
+			if (!skinPartition || !HasBodyMorphVertexData(*skinPartition)) {
+				return;
+			}
 
-				// Apply new morphs to new shape
-				if (bodyMorph.second.HasMorphs(refr) || existingMorphs)
-				{
-					if (skinPartition)
-					{
-						// Deep copy starts at refcount 1, held by partitionObj. The task takes its
-						// own reference and releases it when the NiPointer goes out of scope.
-						RE::NiPointer<RE::NiObject> partitionObj;
-						skinPartition->CreateDeepCopy(partitionObj);
-						RE::NiSkinPartition* newSkinPartition = netimmerse_cast<RE::NiSkinPartition*>(partitionObj.get());
+			if (!HasValidExtraData(*bodyGeometry)) {
+				return;
+			}
+			bodyData.reset(netimmerse_cast<RE::NiBinaryExtraData*>(bodyGeometry->GetExtraData("SHAPEDATA")));
+			if ((!bodyData || isAttaching) && !hasMorphs) {
+				return;
+			}
+			binding.reset(netimmerse_cast<RE::NiBinaryExtraData*>(bodyGeometry->GetExtraData(kShapeBindingKey)));
+			sourceLayout = DescribeShape(bodyGeometry.get(), skinInstance.get(), skinPartition.get());
+			auto saved = ReadShapeBinding(binding.get());
+			if ((bodyData && (!bodyData->data || !saved ||
+				!SnapshotMatches(saved->layout, sourceLayout, bodyData->size))) ||
+				(binding && (!saved || saved->layout != sourceLayout))) {
+				// The current vertices may already be morphed. Do not recache
+				// them as neutral when the previous binding is stale or unknown.
+				return;
+			}
 
-						// Reset the Vertices directly
-						if (bodyData && newSkinPartition)
-						{
-							if (!isAttaching)
-							{
-								// Overwrite the vertex data with the original source data
-								for (std::uint32_t p = 0; p < newSkinPartition->numPartitions; ++p)
-								{
-									auto& partition = newSkinPartition->partitions[p];
-									std::uint32_t vertexSize = partition.vertexDesc.GetSize();
+			if (!binding) {
+				saved = SnapshotRecord{ sourceLayout, 0 };
+				binding.reset(RE::NiBinaryExtraData::Create(kShapeBindingKey,
+					reinterpret_cast<const std::uint8_t*>(&*saved), sizeof(*saved)));
+				if (!binding || !binding->data || !bodyGeometry->AddExtraData(binding.get())) {
+					return;
+				}
+			}
+			if (!bodyData) {
+				std::vector<VertexUpload> sourceUploads;
+				if (!GetVertexUploads(*skinPartition, sourceLayout.vertexBytes, sourceUploads)) {
+					return;
+				}
+				bodyData.reset(RE::NiBinaryExtraData::Create("SHAPEDATA",
+					sourceUploads.front().data, sourceLayout.vertexBytes));
+				if (!bodyData || !bodyData->data || !bodyGeometry->AddExtraData(bodyData.get())) {
+					return;
+				}
+			}
+			// Reserve before cloning or invoking callbacks. An older queued
+			// task may run during preparation and must already be ineligible.
+			request = ++saved->latestRequest;
+			memcpy(binding->data, &*saved, sizeof(*saved));
+		}
 
-									memcpy(partition.buffData->rawVertexData, bodyData->data, newSkinPartition->vertexCount * vertexSize);
-								}
-							}
-						}
-
-						if (newSkinPartition)
-						{
-							// No existing morphs, copy the current vertex block
-							if (!bodyData) {
-								auto& partition = newSkinPartition->partitions[0];
-								std::uint32_t vertexSize = partition.vertexDesc.GetSize();
-
-								bodyData = RE::NiPointer<RE::NiBinaryExtraData>(
-									RE::NiBinaryExtraData::Create("SHAPEDATA", partition.buffData->rawVertexData, newSkinPartition->vertexCount * vertexSize));
-								bodyGeometry->AddExtraData(bodyData.get());
-							}
-
-							if (bodyData)
-							{
-								auto& partition = newSkinPartition->partitions[0];
-								std::uint32_t vertexSize = partition.vertexDesc.GetSize();
-								std::uint32_t vertexCount = newSkinPartition->vertexCount;
-								TriShapeVertexData::Layout layout;
-								layout.vertexDesc = partition.buffData->vertexDesc;
-								layout.vertexData = partition.buffData->rawVertexData;
-
-								std::function<void(const TriShapeVertexDataPtr, float)> vertexMorpher = [&](const TriShapeVertexDataPtr morphData, float morphFactor)
-								{
-									if (morphFactor != 0.0f)
-									{
-										morphData->ApplyMorph(vertexCount, &layout, morphFactor);
-									}
-								};
-
-								std::function<void(const TriShapeVertexDataPtr, float)> uvMorpher = [&](const TriShapeVertexDataPtr morphData, float morphFactor)
-								{
-									if (morphFactor != 0.0f)
-									{
-										morphData->ApplyMorph(vertexCount, &layout, morphFactor);
-									}
-								};
-
-								// Applies all morphs for this shape
-								bodyMorph.second.ApplyMorphs(refr, vertexMorpher, bodyMorph.second.HasUV() ? uvMorpher : nullptr);
-
-								if (g_enableBodyNormalRecalculate)
-								{
-									NormalApplicator applicator(bodyGeometry, RE::NiPointer<RE::NiSkinPartition>(newSkinPartition));
-									applicator.Apply();
-								}
-
-								g_bodyMorphInterface.ForEachMorphShapeCallback([&](IBodyMorphInterface::MorphShapeCallback cb)
-								{
-									cb(refr, rootNode, bodyGeometry.get(), skinPartition.get(), bodyData.get());
-								});
-
-								// Propagate the data to the other partitions
-								for (std::uint32_t p = 1; p < newSkinPartition->numPartitions; ++p)
-								{
-									auto& pPartition = newSkinPartition->partitions[p];
-									memcpy(pPartition.buffData->rawVertexData, partition.buffData->rawVertexData, newSkinPartition->vertexCount * vertexSize);
-								}
-
-								partitionUpdates.push_back(new NIOVTaskUpdateSkinPartition(skinInstance.get(), newSkinPartition, g_bodyMorphGPUCopy, g_bodyMorphRebind));
-							}
-						}
-					}
+		RE::NiPointer<RE::NiObject> partitionObj;
+		skinPartition->CreateDeepCopy(partitionObj);
+		auto* newSkinPartition = netimmerse_cast<RE::NiSkinPartition*>(partitionObj.get());
+		if (!newSkinPartition || newSkinPartition == skinPartition.get() ||
+			!HasBodyMorphVertexData(*newSkinPartition)) {
+			return;
+		}
+		for (std::uint32_t p = 0; p < newSkinPartition->numPartitions; ++p) {
+			const auto* candidate = newSkinPartition->partitions[p].buffData;
+			for (std::uint32_t s = 0; s < skinPartition->numPartitions; ++s) {
+				if (candidate->rawVertexData == skinPartition->partitions[s].buffData->rawVertexData) {
+					return;
 				}
 			}
 		}
+		auto cloneLayout = DescribeShape(bodyGeometry.get(), skinInstance.get(), newSkinPartition);
+		cloneLayout.skinPartition = sourceLayout.skinPartition;
+		std::vector<VertexUpload> cloneUploads;
+		if (!SnapshotMatches(sourceLayout, cloneLayout, bodyData->size) ||
+			!GetVertexUploads(*newSkinPartition, cloneLayout.vertexBytes, cloneUploads)) {
+			return;
+		}
+
+		auto& partition = newSkinPartition->partitions[0];
+		const auto vertexCount = newSkinPartition->vertexCount;
+		const auto vertexBytes = sourceLayout.vertexBytes;
+		if (!isAttaching) {
+			for (std::uint32_t p = 0; p < newSkinPartition->numPartitions; ++p) {
+				memcpy(newSkinPartition->partitions[p].buffData->rawVertexData, bodyData->data, vertexBytes);
+			}
+		}
+
+		TriShapeVertexData::Layout layout;
+		layout.vertexDesc = partition.buffData->vertexDesc;
+		layout.vertexData = partition.buffData->rawVertexData;
+		const std::function<void(const TriShapeVertexDataPtr, float)> applyDelta =
+			[&](const TriShapeVertexDataPtr morphData, float morphFactor)
+		{
+			if (morphFactor != 0.0f) {
+				morphData->ApplyMorph(static_cast<std::uint16_t>(vertexCount), &layout, morphFactor);
+			}
+		};
+		bodyMorph.second.ApplyMorphs(refr, applyDelta, bodyMorph.second.HasUV() ? applyDelta : nullptr);
+
+		if (g_enableBodyNormalRecalculate) {
+			NormalApplicator applicator(bodyGeometry, RE::NiPointer<RE::NiSkinPartition>(newSkinPartition));
+			applicator.Apply();
+		}
+
+		g_bodyMorphInterface.ForEachMorphShapeCallback([&](IBodyMorphInterface::MorphShapeCallback cb)
+		{
+			cb(refr, rootNode, bodyGeometry.get(), skinPartition.get(), bodyData.get());
+		});
+
+		for (std::uint32_t p = 1; p < newSkinPartition->numPartitions; ++p) {
+			auto* destination = newSkinPartition->partitions[p].buffData->rawVertexData;
+			if (destination != layout.vertexData) {
+				memcpy(destination, layout.vertexData, vertexBytes);
+			}
+		}
+
+		partitionUpdates.push_back(new NIOVTaskUpdateSkinPartition(
+			bodyGeometry.get(), skinInstance.get(), newSkinPartition, binding.get(), skinPartition.get(), sourceLayout,
+			request, g_bodyMorphGPUCopy, g_bodyMorphRebind));
 	};
 
 	RE::BSGeometry* geometry = rootNode ? rootNode->AsGeometry() : nullptr;
@@ -645,7 +831,7 @@ void MorphFileCache::ForEachShape(std::function<void(const SKEEFixedString&, con
 	}
 }
 
-void MorphFileCache::ApplyMorphs(RE::TESObjectREFR * refr, RE::NiAVObject * rootNode, bool isAttaching, bool defer)
+std::vector<NIOVTaskUpdateSkinPartition*> MorphFileCache::ApplyMorphs(RE::TESObjectREFR * refr, RE::NiAVObject * rootNode, bool isAttaching)
 {
 	using namespace concurrency;
 	using namespace std;
@@ -655,13 +841,25 @@ void MorphFileCache::ApplyMorphs(RE::TESObjectREFR * refr, RE::NiAVObject * root
 	SKSE::log::debug("{} - Applying morphs to reference {} ({:08X}) on node {} [{:#x}] of skeleton {} [{:#x}]", __FUNCTION__, refr->GetName(), refr->formID, rootNode->name.c_str(), (std::uintptr_t)rootNode, skeleton->name.c_str(), (std::uintptr_t)skeleton);
 #endif
 
+	if (auto* geometry = rootNode ? rootNode->AsGeometry() : nullptr) {
+		const auto shape = SKEE::BodyMorphDispatch::FindDirectShape(vertexMap, SKEEFixedString(geometry->name.c_str()));
+		if (shape == vertexMap.end()) {
+			return {};
+		}
+
+		// Different TRI shapes would otherwise all write to this same geometry.
+		return ApplyMorph(refr, rootNode, isAttaching, *shape);
+	}
+
 	vector<NIOVTaskUpdateSkinPartition*> partitionUpdates;
 	if (g_parallelMorphing)
 	{
 		vector<task<vector<NIOVTaskUpdateSkinPartition*>>> tasks;
 		for (const auto& it : vertexMap)
 		{
-			tasks.push_back(create_task([&]() { return ApplyMorph(refr, rootNode, isAttaching, it); }));
+			tasks.push_back(create_task([this, refr, rootNode, isAttaching, shape = &it]() {
+				return ApplyMorph(refr, rootNode, isAttaching, *shape);
+			}));
 		}
 
 		auto joinTask = when_all(begin(tasks), end(tasks));
@@ -682,51 +880,61 @@ void MorphFileCache::ApplyMorphs(RE::TESObjectREFR * refr, RE::NiAVObject * root
 		}
 	}
 
-	{
-		static std::uint32_t mainThreadId = GetCurrentThreadId(); // captured on first call (game load, main thread)
-		defer = mainThreadId != GetCurrentThreadId();
-	}
-
-	for (auto update : partitionUpdates)
-	{
-		if (defer)
-		{
-			SKEE_AddTask(SKSE::GetTaskInterface(), update);
-		}
-		else
-		{
-			update->Run();
-			update->Dispose();
-		}
-	}
+	return partitionUpdates;
 }
 
 void MorphCache::ApplyMorphs(RE::TESObjectREFR * refr, RE::NiAVObject * rootNode, bool isAttaching, bool deferUpdate)
 {
-	std::lock_guard locker(m_lock);
+	SKEE::BodyMorphDispatch::PrepareThenDispatch(
+		m_lock,
+		[&]() {
+			std::vector<NIOVTaskUpdateSkinPartition*> partitionUpdates;
+			MorphFileCache * fileCache = nullptr;
 
-	MorphFileCache * fileCache = nullptr;
+			// Find the BODYTRI and cache it while the cache contents are stable.
+			VisitObjects(rootNode, [&](RE::NiAVObject* object) {
+				if (!object || !HasValidExtraData(*object)) {
+					return false;
+				}
+				RE::NiStringExtraData* stringData = netimmerse_cast<RE::NiStringExtraData*>(object->GetExtraData("BODYTRI"));
+				if (stringData) {
+					SKEEFixedString filePath = CreateTRIPath(stringData->value);
+					CacheFile(filePath.c_str());
+					auto it = m_data.find(filePath);
+					if (it != m_data.end()) {
+						fileCache = &it->second;
+						return true;
+					}
+				}
 
-	// Find the BODYTRI and cache it
-	VisitObjects(rootNode, [&](RE::NiAVObject* object) {
-		RE::NiStringExtraData* stringData = netimmerse_cast<RE::NiStringExtraData*>(object->GetExtraData("BODYTRI"));
-		if (stringData) {
-			SKEEFixedString filePath = CreateTRIPath(stringData->value);
-			CacheFile(filePath.c_str());
-			auto it = m_data.find(filePath);
-			if (it != m_data.end()) {
-				fileCache = &it->second;
-				return true;
+				return false;
+			});
+
+			if (fileCache && !fileCache->vertexMap.empty())
+				partitionUpdates = fileCache->ApplyMorphs(refr, rootNode, isAttaching);
+
+			Shrink();
+			return partitionUpdates;
+		},
+		[&](std::vector<NIOVTaskUpdateSkinPartition*> partitionUpdates) {
+			// Preserve the legacy first-call main-thread detection, but dispatch only
+			// after PrepareThenDispatch has released MorphCache::m_lock.
+			static std::uint32_t mainThreadId = GetCurrentThreadId();
+			deferUpdate = mainThreadId != GetCurrentThreadId();
+
+			for (auto update : partitionUpdates)
+			{
+				if (deferUpdate)
+				{
+					SKEE_AddTask(SKSE::GetTaskInterface(), update);
+				}
+				else
+				{
+					update->Run();
+					update->Dispose();
+				}
 			}
-		}
-
-		return false;
-	});
-
-	if (fileCache && !fileCache->vertexMap.empty())
-		fileCache->ApplyMorphs(refr, rootNode, isAttaching, deferUpdate);
-
-	Shrink();
+		});
 }
 
 void MorphCache::UpdateMorphs(RE::TESObjectREFR * refr, bool deferUpdate)
@@ -1145,12 +1353,17 @@ void NIOVTaskUpdateModelWeight::Run()
 	}
 }
 
-NIOVTaskUpdateSkinPartition::NIOVTaskUpdateSkinPartition(RE::NiSkinInstance * skinInstance, RE::NiSkinPartition * partition, bool gpuCopy, bool rebindDynamic)
+NIOVTaskUpdateSkinPartition::NIOVTaskUpdateSkinPartition(RE::BSGeometry* geometry, RE::NiSkinInstance* skinInstance,
+	RE::NiSkinPartition* partition, RE::NiBinaryExtraData* binding, RE::NiSkinPartition* sourcePartition,
+	SnapshotBinding prepared, std::uint64_t request, bool gpuCopy, bool rebindDynamic) :
+	m_geometry(geometry), m_binding(binding), m_sourcePartition(sourcePartition), m_partition(partition),
+	m_skinInstance(skinInstance), m_prepared(prepared), m_request(request), m_copyGPU(gpuCopy), m_rebindDynamic(rebindDynamic)
 {
-	m_skinInstance = RE::NiPointer<RE::NiSkinInstance>(skinInstance);
-	m_partition = RE::NiPointer<RE::NiSkinPartition>(partition);
-	m_copyGPU = gpuCopy;
-	m_rebindDynamic = rebindDynamic;
+}
+
+NIOVTaskUpdateSkinPartition::NIOVTaskUpdateSkinPartition(RE::NiSkinInstance* skinInstance, RE::NiSkinPartition* partition) :
+	NIOVTaskUpdateSkinPartition(nullptr, skinInstance, partition, nullptr, nullptr, {}, 0, false, false)
+{
 }
 
 void NIOVTaskUpdateSkinPartition::Dispose(void)
@@ -1160,121 +1373,102 @@ void NIOVTaskUpdateSkinPartition::Dispose(void)
 
 void NIOVTaskUpdateSkinPartition::Run()
 {
-	if (m_skinInstance && m_partition)
-	{
-		REX::W32::EnterCriticalSection(&RE::BSGraphics::Renderer::GetSingleton()->GetRendererData().lock);
-		REX::W32::EnterCriticalSection(&m_skinInstance->lock);
-		auto & partition = m_partition->partitions[0];
-		std::uint32_t vertexSize = partition.vertexDesc.GetSize();
-		std::uint32_t vertexCount = m_partition->vertexCount;
+	using namespace REX::W32;
+	auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
+	if (!renderer || !m_skinInstance || !m_partition) {
+		return;
+	}
 
-		REX::W32::D3D11_BUFFER_DESC desc;
-		reinterpret_cast<REX::W32::ID3D11Buffer*>(partition.buffData->vertexBuffer)->GetDesc(&desc);
+	utils::ScopedCriticalSection rendererLock(&renderer->GetRendererData().lock);
+	utils::ScopedCriticalSection skinLock(&m_skinInstance->lock);
+	std::lock_guard snapshotLock(g_bodyMorphSnapshotMutex);
+	if (!HasBodyMorphVertexData(*m_partition)) {
+		return;
+	}
 
-		// Rebind functionality to switch buffer to be dynamic, and then re-use it across all partitions
-		if (m_rebindDynamic && desc.usage != REX::W32::D3D11_USAGE_DYNAMIC)
-		{
-			REX::W32::D3D11_BUFFER_DESC newDesc = desc;
-			newDesc.usage = REX::W32::D3D11_USAGE_DYNAMIC;
-			newDesc.cpuAccessFlags |= REX::W32::D3D11_CPU_ACCESS_WRITE;
+	const auto next = DescribeShape(m_geometry.get(), m_skinInstance.get(), m_partition.get());
+	auto* currentPartition = m_skinInstance->skinPartition.get();
+	if (m_geometry) {
+		if (!currentPartition || currentPartition != m_sourcePartition.get() ||
+			m_geometry->skinInstance.get() != m_skinInstance.get() ||
+			!HasBodyMorphVertexData(*currentPartition) || !HasValidExtraData(*m_geometry) ||
+			m_geometry->GetExtraData(kShapeBindingKey) != m_binding.get()) {
+			return;
+		}
+		const auto current = DescribeShape(m_geometry.get(), m_skinInstance.get(), currentPartition);
+		const auto saved = ReadShapeBinding(m_binding.get());
+		if (!saved || !SKEE::BodyMorphDispatch::PreparedRequestMatches(m_request, m_prepared, *saved, current, next)) {
+			return;
+		}
+	}
 
-			REX::W32::ID3D11Buffer* buffer = nullptr;
-			REX::W32::D3D11_SUBRESOURCE_DATA data;
-			data.sysMem = partition.buffData->rawVertexData;
-			data.sysMemPitch = vertexCount * vertexSize;
-			data.sysMemSlicePitch = 0;
-			
-			if (SUCCEEDED(RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().forwarder->CreateBuffer(&newDesc, &data, &buffer)))
-			{
-				// Borrow the exact same partition and skip the copy entirely
-				for (std::uint32_t p = 0; p < m_partition->numPartitions; ++p)
-				{
-					auto& pPartition = m_partition->partitions[p];
-					pPartition.buffData->vertexBuffer->Release();
-					pPartition.buffData->vertexBuffer = buffer;
-					pPartition.buffData->vertexBuffer->AddRef();
-				}
+	auto& runtime = renderer->GetRuntimeData();
+	std::vector<VertexUpload> uploads;
+	if (!runtime.context || !GetVertexUploads(*m_partition, next.vertexBytes, uploads)) {
+		SKSE::log::warn("Skipping skin partition upload: incompatible vertex buffer or missing render context");
+		return;
+	}
 
-				// The partitions will now take ownership
-				partition.buffData->vertexBuffer->Release();
+	const auto& first = uploads.front();
+	bool rebound = false;
+	if (m_rebindDynamic && first.desc.usage != D3D11_USAGE_DYNAMIC && runtime.forwarder) {
+		auto desc = first.desc;
+		desc.usage = D3D11_USAGE_DYNAMIC;
+		desc.cpuAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		D3D11_SUBRESOURCE_DATA data{};
+		data.sysMem = first.data;
+		data.sysMemPitch = next.vertexBytes;
 
-				desc = newDesc;
+		ComPtr<ID3D11Buffer> buffer;
+		if (runtime.forwarder->CreateBuffer(&desc, &data, buffer.ReleaseAndGetAddressOf()) >= 0 && buffer.Get()) {
+			ReplaceVertexBuffer(*m_partition, nullptr, *buffer.Get());
+			rebound = true;
+		}
+	}
+
+	// WRITE_DISCARD may fail after an earlier upload. Check the partition that
+	// is visible through this skin even for callers without a geometry snapshot.
+	if (!rebound && currentPartition) {
+		const bool mayMap = first.desc.usage == D3D11_USAGE_DYNAMIC ||
+			(!m_copyGPU && std::any_of(uploads.begin(), uploads.end(), [](const auto& upload) {
+				return upload.desc.usage == D3D11_USAGE_DYNAMIC;
+			}));
+		// If the live partition's range is invalid, treat aliasing as unknown
+		// and stage before writing to any potentially visible buffers.
+		bool aliasesLiveBuffer = mayMap && currentPartition->numPartitions > currentPartition->partitions.size();
+		for (std::uint32_t p = 0; mayMap && !aliasesLiveBuffer && p < currentPartition->numPartitions; ++p) {
+			const auto* liveShape = currentPartition->partitions[p].buffData;
+			const auto* liveBuffer = liveShape ? liveShape->vertexBuffer : nullptr;
+			aliasesLiveBuffer = liveBuffer && std::any_of(uploads.begin(), uploads.end(), [liveBuffer](const auto& upload) {
+				return liveBuffer == upload.buffer;
+			});
+		}
+		if (aliasesLiveBuffer) {
+			if (!runtime.forwarder || !StageVertexBuffers(*runtime.forwarder, *m_partition, uploads, m_copyGPU)) {
+				return;
+			}
+			rebound = true;
+		}
+	}
+
+	if (!rebound) {
+		if (!UploadVertices(*runtime.context, first, next.vertexBytes)) {
+			return;
+		}
+		for (std::size_t p = 1; p < uploads.size(); ++p) {
+			const auto& target = uploads[p];
+			if (m_copyGPU) {
+				runtime.context->CopyResource(target.buffer, first.buffer);
+			} else if (!UploadVertices(*runtime.context, target, next.vertexBytes)) {
+				return;
 			}
 		}
-		
-		// Perform the resource copy either on CPU or GPU, and only on partitions that differ
-		auto deviceContext = RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().context;
-		switch (desc.usage)
-		{
-		case REX::W32::D3D11_USAGE_DEFAULT:
-		{
-			deviceContext->UpdateSubresource(partition.buffData->vertexBuffer, 0, nullptr, partition.buffData->rawVertexData, vertexCount * vertexSize, 0);
+	}
 
-			if (m_copyGPU)
-			{
-				for (std::uint32_t p = 1; p < m_partition->numPartitions; ++p)
-				{
-					auto& pPartition = m_partition->partitions[p];
-					if (pPartition.buffData->vertexBuffer != partition.buffData->vertexBuffer) {
-						deviceContext->CopyResource(pPartition.buffData->vertexBuffer, partition.buffData->vertexBuffer);
-					}
-				}
-			}
-			else
-			{
-				for (std::uint32_t p = 1; p < m_partition->numPartitions; ++p)
-				{
-					auto& pPartition = m_partition->partitions[p];
-					if (pPartition.buffData->vertexBuffer != partition.buffData->vertexBuffer) {
-						deviceContext->UpdateSubresource(pPartition.buffData->vertexBuffer, 0, nullptr, pPartition.buffData->rawVertexData, vertexCount * vertexSize, 0);
-					}
-				}
-			}
-			break;
-		}
-		case REX::W32::D3D11_USAGE_DYNAMIC:
-		{
-			if (desc.cpuAccessFlags & REX::W32::D3D11_CPU_ACCESS_WRITE) {
-				REX::W32::D3D11_MAPPED_SUBRESOURCE mappedResource;
-				if (deviceContext->Map(partition.buffData->vertexBuffer, 0, REX::W32::D3D11_MAP_WRITE_DISCARD, 0, &mappedResource) == S_OK) {
-					memcpy(mappedResource.data, partition.buffData->rawVertexData, vertexCount * vertexSize);
-					deviceContext->Unmap(partition.buffData->vertexBuffer, 0);
-				}
-
-				if (m_copyGPU)
-				{
-					for (std::uint32_t p = 1; p < m_partition->numPartitions; ++p)
-					{
-						auto& pPartition = m_partition->partitions[p];
-						if (pPartition.buffData->vertexBuffer != partition.buffData->vertexBuffer) {
-							deviceContext->CopyResource(pPartition.buffData->vertexBuffer, partition.buffData->vertexBuffer);
-						}
-					}
-				}
-				else
-				{
-					for (std::uint32_t p = 1; p < m_partition->numPartitions; ++p)
-					{
-						auto& pPartition = m_partition->partitions[p];
-						if (pPartition.buffData->vertexBuffer != partition.buffData->vertexBuffer) {
-							if (deviceContext->Map(pPartition.buffData->vertexBuffer, 0, REX::W32::D3D11_MAP_WRITE_DISCARD, 0, &mappedResource) == S_OK) {
-								memcpy(mappedResource.data, pPartition.buffData->rawVertexData, vertexCount * vertexSize);
-								deviceContext->Unmap(pPartition.buffData->vertexBuffer, 0);
-							}
-						}
-					}
-				}
-			}
-			break;
-		default:
-			SKSE::log::error("{} - Failure to copy morph data into resource", __FUNCTION__);
-			break;
-		}
-		}
-
-		m_skinInstance->skinPartition = m_partition;
-		REX::W32::LeaveCriticalSection(&m_skinInstance->lock);
-		REX::W32::LeaveCriticalSection(&RE::BSGraphics::Renderer::GetSingleton()->GetRendererData().lock);
+	m_skinInstance->skinPartition = m_partition;
+	if (m_binding) {
+		const SnapshotRecord published{ next, m_request };
+		memcpy(m_binding->data, &published, sizeof(published));
 	}
 }
 
