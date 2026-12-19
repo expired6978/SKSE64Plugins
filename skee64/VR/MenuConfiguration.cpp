@@ -17,6 +17,7 @@ namespace SKEE::MenuConfiguration
         bool forceVertical{true};
         std::string playerName;
         bool overrideExistingPlayerName{};
+        bool useSteamFrameKeyboard{}, vrKeyboardDiagnostics{};
         int legacyQuill{-1}, steamVRQuill{-1}, ocuQuill{-1};
         constexpr std::array<const char*, 3> profileNames{ "Flat", "VR Normal", "VR Face" };
         struct Field { const char* key; const char* member; double minimum, maximum; };
@@ -105,6 +106,8 @@ namespace SKEE::MenuConfiguration
             playerName.clear();
         }
         overrideExistingPlayerName = readOption && Number(readOption("VR", "bOverrideExistingPlayerName"), 0, 1) == 1;
+        useSteamFrameKeyboard = readOption && Number(readOption("VR", "bSteamFrameKeyboard"), 0, 1) == 1;
+        vrKeyboardDiagnostics = readOption && Number(readOption("VR", "bVRKeyboardDiagnostics"), 0, 1) == 1;
         const auto quillOption = [](const char* key) {
             const auto value = readOption ? Number(readOption("VR", key), 0, 1) : -9999;
             return value == -9999 ? -1 : static_cast<int>(value);
@@ -117,6 +120,8 @@ namespace SKEE::MenuConfiguration
     bool PlacementForceVertical() { return forceVertical; }
     const std::string& PlayerName() { return playerName; }
     bool OverrideExistingPlayerName() { return overrideExistingPlayerName; }
+    bool UseSteamFrameKeyboard() { return useSteamFrameKeyboard; }
+    bool VRKeyboardDiagnostics() { return vrKeyboardDiagnostics; }
     bool UseQuill()
     {
         const auto runtime = VR::ActiveRuntime();

@@ -78,7 +78,79 @@ int main()
     edit(draft, "b", EditResult::Applied, limit + "b");
     edit(draft, "c", EditResult::TooLong, limit + "b");
     edit(draft, "\bZ", EditResult::Applied, limit + "Z");
+
+    using namespace SKEE::VR::KeyboardPolicy;
+    if (KeyboardEventBelongs(1, 2, true) || KeyboardEventBelongs(0, 2, true) ||
+        !KeyboardEventBelongs(2, 2, true) || !KeyboardEventBelongs(0, 2, false) ||
+        KeyboardEventBelongs(1, 2, false)) {
+        std::cerr << "FAIL keyboard event ownership\n";
+        ++failures;
+    }
+    draft = "Prisoner";
+    CompactInputState state;
+    const auto compact = [&](std::string_view event,
+        CompactEdit expected, std::string_view text, bool expectedEdited, std::size_t maxBytes = 255) {
+        if (EditCompactDraft(draft, state, event, maxBytes) != expected ||
+            draft != text || state.edited != expectedEdited) {
+            std::cerr << "FAIL compact keyboard edit\n";
+            ++failures;
+        }
+    };
+    compact("\n", CompactEdit::Ignored, "Prisoner", false);
+    const std::string_view repeatedPayloads[]{ "r", "r" };
+    for (const auto payload : repeatedPayloads) {
+        compact(payload, CompactEdit::Applied, state.edited ? "rr" : "r", true);
+    }
+    if (!state.CanAccept()) ++failures;
+    compact("\x7F", CompactEdit::Applied, "r", true);
+    compact("\xC3\xA9", CompactEdit::Applied, "r\xC3\xA9", true);
+    compact("\b", CompactEdit::Applied, "r", true);
+    compact("s", CompactEdit::TooLong, "r", true, 1);
+    compact("\x1B", CompactEdit::Cancel, "r", true);
+    draft = "Prisoner";
+    state = {};
+    compact("\b", CompactEdit::Applied, "Prisone", true);
+
+    // Both events may see the last key when the UI drains a queued batch.
+    // Distinct presses and genuine repeats both lack an event-specific edit.
+    for (const std::string_view presses : { "rs", "rr" }) {
+        draft = "Prisoner";
+        state = {};
+        authoritative = presses.back();
+        for (const auto press : presses) {
+            (void)press;
+            const auto sample = ReadKeyBuffer(reader);
+            if (!sample.valid || sample.bytes != 1) ++failures;
+            compact({}, CompactEdit::PayloadMissing, "Prisoner", false);
+        }
+        compact("x", CompactEdit::Ignored, "Prisoner", false);
+        if (state.CanAccept()) ++failures;
+    }
+
+    authoritative = "\xC3\xA9";
+    const auto key = ReadKeyBuffer(reader);
+    if (!key.valid || key.count != 2 || key.bytes != 2 || std::string_view(key.status) != "count_excludes_nul") ++failures;
+    if (key.text != authoritative || std::string_view(ReadbackKind(key)) != "scalar") ++failures;
+    const auto inclusive = ReadKeyBuffer([&](char* out, std::uint32_t cap) { return reader(out, cap) + 1; });
+    if (!inclusive.valid || inclusive.count != 3 || inclusive.bytes != 2 ||
+        std::string_view(inclusive.status) != "count_includes_nul") ++failures;
+    const auto inconsistent = ReadKeyBuffer([&](char* out, std::uint32_t cap) { reader(out, cap); return 0U; });
+    if (inconsistent.valid || inconsistent.bytes != 2 || std::string_view(inconsistent.status) != "count_mismatch") ++failures;
+    const auto truncated = ReadKeyBuffer([&](char* out, std::uint32_t cap) { reader(out, cap); return cap + 1; });
+    if (truncated.valid || std::string_view(truncated.status) != "count_mismatch") ++failures;
+    if (ReadKeyBuffer([](char*, std::uint32_t) { return 0U; }).valid) ++failures;
+    if (ReadKeyBuffer([](char*, std::uint32_t capacity) { return capacity + 1; }).valid) ++failures;
+    authoritative.clear();
+    const auto emptyKey = ReadKeyBuffer(reader);
+    if (!emptyKey.valid || emptyKey.count != 0 || emptyKey.bytes != 0) ++failures;
+    authoritative = "\xC3";
+    if (ReadKeyBuffer(reader).valid) ++failures;
+
+    authoritative = "\n";
+    if (std::string_view(ReadbackKind(ReadKeyBuffer(reader))) != "separator") ++failures;
+    authoritative = "Bjorn";
+    if (std::string_view(ReadbackKind(ReadKeyBuffer(reader))) != "multiple_scalars") ++failures;
 	if (failures) return 1;
-	std::cout << "PASS: native VR keyboard UTF-8 policy cases (not runtime keyboard qualification)\n";
+	std::cout << "PASS: native VR keyboard UTF-8, buffered and compact input policy cases\n";
 	return 0;
 }
