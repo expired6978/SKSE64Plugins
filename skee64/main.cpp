@@ -659,15 +659,18 @@ void SKSEMessageHandler(SKSE::MessagingInterface::Message * message)
 		}
 		break;
 		case SKSE::MessagingInterface::kPreLoadGame:
+			g_overlayInterface.BeginSaveLoad();
 			g_enableBodyInit = false;
 			g_tintMaskInterface.ManageTints();
 			break;
 		case SKSE::MessagingInterface::kPostLoadGame:
 			g_enableBodyInit = true;
 			g_tintMaskInterface.ReleaseTints();
+			g_overlayInterface.FinishSaveLoad(message->data != nullptr);
 			break;
 		case SKSE::MessagingInterface::kNewGame:
 		{
+			g_overlayInterface.FinishSaveLoad(false);
 			g_actorUpdateManager.setNewGame(true);
 			break;
 		}

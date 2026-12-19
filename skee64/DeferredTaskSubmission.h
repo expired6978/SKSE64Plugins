@@ -14,6 +14,8 @@ namespace skee
 class DeferredTaskSubmission
 {
 public:
+	static bool InLockedBatch() noexcept { return s_pending != nullptr; }
+
 	template <class Mutex, class Callback>
 	void WhileLocked(Mutex& mutex, Callback&& callback)
 	{
