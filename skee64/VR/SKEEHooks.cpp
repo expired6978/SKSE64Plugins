@@ -74,6 +74,7 @@
 #include <queue>
 
 #include <array>
+#include <type_traits>
 #include <atomic>
 #include <cstring>
 #include <cstdint>
@@ -838,12 +839,9 @@ public:
 
 bool IsPlayable_Hooked(RE::BGSHeadPart* headPart)
 {
-	if (headPart->type.underlying() >= (std::uint32_t)RE::BGSHeadPart::HeadPartType::kTotal)
-	{
-		return false;
-	}
-
-	return headPart->flags.any(RE::BGSHeadPart::Flag::kPlayable);
+	return headPart &&
+		headPart->type.underlying() < static_cast<std::uint32_t>(RE::BGSHeadPart::HeadPartType::kTotal) &&
+		headPart->flags.any(RE::BGSHeadPart::Flag::kPlayable);
 }
 
 std::uint8_t GetSex_Hooked(RE::TESNPC* npc)
@@ -1751,6 +1749,41 @@ namespace
 		}
 	}
 
+	void InstallVRNativeHeadPartBounds()
+	{
+		static_assert(std::extent_v<decltype(RE::RaceSexMenu::VR_RUNTIME_DATA::headParts)> ==
+			static_cast<std::size_t>(RE::BGSHeadPart::HeadPartType::kTotal));
+		const VRCallPatch patch{
+			"native-head-part-bounds", SKEE::VR::Address::LoadSliders.address() + 0x27D,
+			reinterpret_cast<std::uintptr_t>(IsPlayable_Hooked), REL::Module::get().base() + 0x00341CB0
+		};
+
+		// Qualify the argument, native predicate, and the branch that skips the
+		// list append. The custom part registry uses an earlier, independent hook.
+		constexpr std::array<std::uint8_t, 16> consumer{
+			0x49, 0x8B, 0xCE, 0xE8, 0x7E, 0xE0, 0xA5, 0xFF,
+			0x84, 0xC0, 0x74, 0x5A, 0x49, 0x63, 0x46, 0x6C
+		};
+		constexpr std::array<std::uint8_t, 7> predicate{
+			0x0F, 0xB6, 0x41, 0x68, 0x24, 0x01, 0xC3
+		};
+		const auto consumerAddress = patch.address - 3;
+		const auto predicateAddress = patch.expectedTarget;
+		if (!IsVRTextAddress(consumerAddress, consumer.size()) ||
+			!IsVRTextAddress(predicateAddress, predicate.size()) ||
+			std::memcmp(reinterpret_cast<const void*>(consumerAddress), consumer.data(), consumer.size()) != 0 ||
+			std::memcmp(reinterpret_cast<const void*>(predicateAddress), predicate.data(), predicate.size()) != 0 ||
+			!ValidateVRCallPatch(patch)) {
+			SKSE::log::error("VR native head-part bounds skipped: LoadSliders predicate contract did not match");
+			return;
+		}
+		if (!InitializeSKEEHookTrampolines()) {
+			SKSE::log::error("VR native head-part bounds skipped: slider trampolines could not be allocated");
+			return;
+		}
+		CommitVRCallPatches(std::array{ patch });
+	}
+
 	SKEEHookGroupResult InstallVRNativeSliderHooks()
 	{
 		if (!g_hookNativeSliders || !g_hookSliderCallbacks) {
@@ -2605,6 +2638,7 @@ SKEEHookInstallResult InstallSKEEHooks()
 			return *installedResult;
 		}
 		const auto bodySystems = InstallVRBodySystemHooks();
+		InstallVRNativeHeadPartBounds();
 		const auto nativeSliders = InstallVRNativeSliderHooks();
 		const auto morphs = InstallVRMorphHooks();
 		const auto sculpt = InstallVRSculptRenderHook();
