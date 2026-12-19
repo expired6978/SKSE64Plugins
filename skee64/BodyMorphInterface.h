@@ -3,6 +3,7 @@
 #include "IPluginInterface.h"
 #include "SafeDataHolder.h"
 #include "IHashType.h"
+#include "BodyMorphDispatchPolicy.h"
 
 #include "RE/B/BSFixedString.h"
 #include "RE/F/FormTypes.h"
@@ -11,6 +12,7 @@
 #include "RE/B/BSGeometry.h"
 #include "RE/N/NiSkinInstance.h"
 #include "RE/N/NiSkinPartition.h"
+#include "RE/N/NiBinaryExtraData.h"
 #include "SKSE/API.h"
 
 #include "StringTable.h"
@@ -201,13 +203,14 @@ class MorphFileCache
 	friend class MorphCache;
 	friend class BodyMorphInterface;
 public:
-	void ApplyMorphs(RE::TESObjectREFR * refr, RE::NiAVObject * rootNode, bool erase = false, bool defer = false);
-	std::vector<NIOVTaskUpdateSkinPartition*> ApplyMorph(RE::TESObjectREFR * refr, RE::NiAVObject * rootNode, bool erase, const std::pair<SKEEFixedString, BodyMorphMap> & bodyMorph);
+	std::vector<NIOVTaskUpdateSkinPartition*> ApplyMorphs(RE::TESObjectREFR * refr, RE::NiAVObject * rootNode, bool erase = false);
 	void ForEachShape(std::function<void(const SKEEFixedString&, const BodyMorphMap&)> functor) const;
 
 	size_t GetByteSize() const { return vertexMap.memoryUsage; }
 
 private:
+	std::vector<NIOVTaskUpdateSkinPartition*> ApplyMorph(RE::TESObjectREFR * refr, RE::NiAVObject * rootNode, bool erase, const std::pair<SKEEFixedString, BodyMorphMap> & bodyMorph);
+
 #ifdef _DEBUG
 	SKEEFixedString path;
 #endif
@@ -261,11 +264,19 @@ public:
 	virtual void Run();
 	virtual void Dispose();
 
-	NIOVTaskUpdateSkinPartition(RE::NiSkinInstance * skinInstance, RE::NiSkinPartition * partition, bool gpuCopy = false, bool rebindDynamic = false);
+	NIOVTaskUpdateSkinPartition(RE::BSGeometry* geometry, RE::NiSkinInstance* skinInstance,
+		RE::NiSkinPartition* partition, RE::NiBinaryExtraData* binding, RE::NiSkinPartition* sourcePartition,
+		SKEE::BodyMorphDispatch::SnapshotBinding prepared, std::uint64_t request, bool gpuCopy, bool rebindDynamic);
+	NIOVTaskUpdateSkinPartition(RE::NiSkinInstance* skinInstance, RE::NiSkinPartition* partition);
 
 private:
+	RE::NiPointer<RE::BSGeometry> m_geometry;
+	RE::NiPointer<RE::NiBinaryExtraData> m_binding;
+	RE::NiPointer<RE::NiSkinPartition> m_sourcePartition;
 	RE::NiPointer<RE::NiSkinPartition>	m_partition;
 	RE::NiPointer<RE::NiSkinInstance>	m_skinInstance;
+	const SKEE::BodyMorphDispatch::SnapshotBinding m_prepared;
+	const std::uint64_t m_request;
 	bool m_copyGPU;
 	bool m_rebindDynamic;
 };
