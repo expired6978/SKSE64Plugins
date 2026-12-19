@@ -22,7 +22,9 @@
 #endif
 
 #include <unordered_set>
+#include <exception>
 #include <format>
+#include <vector>
 #include <cstdint>
 #include "NiRTTIUtils.h"
 
@@ -54,6 +56,16 @@ extern bool		g_overlayForceDecal;
 extern bool		g_immediateArmor;
 
 extern std::unordered_set<void*> g_adjustedBlocks;
+
+namespace
+{
+	thread_local unsigned overlayInstallCallbackDepth = 0;
+
+	struct OverlayInstallCallbackScope {
+		OverlayInstallCallbackScope() { ++overlayInstallCallbackDepth; }
+		~OverlayInstallCallbackScope() { --overlayInstallCallbackDepth; }
+	};
+}
 
 skee_u32 OverlayInterface::GetVersion()
 {
@@ -251,11 +263,13 @@ void OverlayInterface::InstallOverlay(const char * nodeName, const char * path, 
 
 		g_overrideInterface.Impl_ApplyNodeOverrides(refr, newShape.get(), true);
 
-		m_callbacks.Lock();
-		for (auto cb : m_callbacks.m_data) {
-			cb.second(refr, newShape.get());
+		{
+			std::lock_guard locker(m_callbacks.m_lock);
+			OverlayInstallCallbackScope callbackScope;
+			for (auto cb : m_callbacks.m_data) {
+				cb.second(refr, newShape.get());
+			}
 		}
-		m_callbacks.Release();
 
 		if(attachNew) {
 			destination->AttachChild(newShape.get(), false);
@@ -372,20 +386,25 @@ RE::TESObjectARMA* GetArmorAddonByMask(RE::TESRace * race, RE::TESObjectARMO * a
 	return nullptr;
 }
 
-SKSETaskRevertOverlay::SKSETaskRevertOverlay(RE::TESObjectREFR * refr, RE::BSFixedString nodeName, std::uint32_t armorMask, std::uint32_t addonMask, bool resetDiffuse)
+SKSETaskRevertOverlay::SKSETaskRevertOverlay(RE::TESObjectREFR * refr, RE::BSFixedString nodeName, std::uint32_t armorMask, std::uint32_t addonMask, bool resetDiffuse, OverlayResetScope scope)
 {
 	m_formId = refr->formID;
 	m_nodeName = nodeName;
 	m_armorMask = armorMask;
 	m_addonMask = addonMask;
 	m_resetDiffuse = resetDiffuse;
+	m_scope = scope;
 }
 
 void SKSETaskRevertOverlay::Run()
 {
 	RE::TESForm * form = RE::TESForm::LookupByID(m_formId);
-	RE::TESObjectREFR * reference = form ? form->As<RE::TESObjectREFR>() : nullptr;
-	if (reference && g_overlayInterface.HasOverlays(reference))
+	Run(form ? form->As<RE::TESObjectREFR>() : nullptr);
+}
+
+void SKSETaskRevertOverlay::Run(RE::TESObjectREFR* reference)
+{
+	if (reference && (m_scope == OverlayResetScope::PreviousMember || g_overlayInterface.HasOverlays(reference)))
 	{
 		RE::Actor * actor = reference ? reference->As<RE::Actor>() : nullptr;
 		if(actor)
@@ -415,26 +434,33 @@ void SKSETaskRevertOverlay::Dispose()
 	delete this;
 }
 
-SKSETaskRevertFaceOverlay::SKSETaskRevertFaceOverlay(RE::TESObjectREFR * refr, RE::BSFixedString nodeName, RE::BGSHeadPart::HeadPartType partType, RE::BSShaderMaterial::Feature shaderType, bool resetDiffuse)
+SKSETaskRevertFaceOverlay::SKSETaskRevertFaceOverlay(RE::TESObjectREFR * refr, RE::BSFixedString nodeName, RE::BGSHeadPart::HeadPartType partType, RE::BSShaderMaterial::Feature shaderType, bool resetDiffuse, OverlayResetScope scope)
 {
 	m_formId = refr->formID;
 	m_nodeName = nodeName;
 	m_partType = partType;
 	m_shaderType = shaderType;
 	m_resetDiffuse = resetDiffuse;
+	m_scope = scope;
 }
 
 void SKSETaskRevertFaceOverlay::Run()
 {
 	RE::TESForm * form = RE::TESForm::LookupByID(m_formId);
-	RE::TESObjectREFR * reference = form ? form->As<RE::TESObjectREFR>() : nullptr;
-	if (reference && g_overlayInterface.HasOverlays(reference))
+	Run(form ? form->As<RE::TESObjectREFR>() : nullptr);
+}
+
+void SKSETaskRevertFaceOverlay::Run(RE::TESObjectREFR* reference)
+{
+	if (reference && (m_scope == OverlayResetScope::PreviousMember || g_overlayInterface.HasOverlays(reference)))
 	{
 		RE::Actor * actor = reference ? reference->As<RE::Actor>() : nullptr;
 		if(actor)
 		{
 			RE::BSFaceGenNiNode* faceNode = GetFaceGenNiNode(static_cast<RE::Actor*>(reference));
 			RE::TESNPC* actorBase = reference->GetBaseObject() ? reference->GetBaseObject()->As<RE::TESNPC>() : nullptr;
+			if (!actorBase)
+				return;
 			RE::BGSHeadPart* headPart = actorBase->GetCurrentHeadPartByType(m_partType);
 			RE::BSFixedString rootName("NPC Root [Root]");
 			RE::NiNode* skeletonRoot = actor->Get3D(false) ? actor->Get3D(false)->AsNode() : nullptr;
@@ -483,7 +509,11 @@ SKSETaskInstallOverlay::SKSETaskInstallOverlay(RE::TESObjectREFR * refr, RE::BSF
 void SKSETaskInstallOverlay::Run()
 {
 	RE::TESForm* form = RE::TESForm::LookupByID(m_formId);
-	RE::TESObjectREFR* reference = form ? form->As<RE::TESObjectREFR>() : nullptr;
+	Run(form ? form->As<RE::TESObjectREFR>() : nullptr);
+}
+
+void SKSETaskInstallOverlay::Run(RE::TESObjectREFR* reference)
+{
 	if (reference && g_overlayInterface.HasOverlays(reference))
 	{
 		RE::Actor* actor = reference ? reference->As<RE::Actor>() : nullptr;
@@ -544,7 +574,11 @@ SKSETaskInstallFaceOverlay::SKSETaskInstallFaceOverlay(RE::TESObjectREFR * refr,
 void SKSETaskInstallFaceOverlay::Run()
 {
 	RE::TESForm* form = RE::TESForm::LookupByID(m_formId);
-	RE::TESObjectREFR* reference = form ? form->As<RE::TESObjectREFR>() : nullptr;
+	Run(form ? form->As<RE::TESObjectREFR>() : nullptr);
+}
+
+void SKSETaskInstallFaceOverlay::Run(RE::TESObjectREFR* reference)
+{
 	if (reference && g_overlayInterface.HasOverlays(reference))
 	{
 		RE::Actor* actor = reference ? reference->As<RE::Actor>() : nullptr;
@@ -617,7 +651,11 @@ SKSETaskModifyOverlay::SKSETaskModifyOverlay(RE::TESObjectREFR * refr, RE::BSFix
 void SKSETaskModifyOverlay::Run()
 {
 	RE::TESForm* form = RE::TESForm::LookupByID(m_formId);
-	RE::TESObjectREFR* reference = form ? form->As<RE::TESObjectREFR>() : nullptr;
+	Run(form ? form->As<RE::TESObjectREFR>() : nullptr);
+}
+
+void SKSETaskModifyOverlay::Run(RE::TESObjectREFR* reference)
+{
 	if (reference && g_overlayInterface.HasOverlays(reference))
 	{
 		RE::Actor* actor = reference ? reference->As<RE::Actor>() : nullptr;
@@ -817,68 +855,291 @@ void OverlayInterface::RevertHeadOverlays(RE::TESObjectREFR * reference, bool re
 
 bool OverlayInterface::HasOverlays(RE::TESObjectREFR * reference)
 {
+	if (!reference)
+		return false;
 	if(reference == RE::PlayerCharacter::GetSingleton()) // Always true for the player
 		return true;
 
-	std::lock_guard<std::recursive_mutex> locker(overlays.m_lock);
-	auto it = overlays.m_data.find(reference->formID);
-	if(it != overlays.m_data.end())
-		return true;
-
-	return false;
+	RE::ObjectRefHandle target;
+	{
+		std::lock_guard locker(overlays.m_lock);
+		auto it = overlays.m_data.find(reference->formID);
+		if (it == overlays.m_data.end())
+			return false;
+		target = it->second;
+	}
+	return target ? target.get().get() == reference : RE::TESForm::LookupByID(reference->formID) == reference;
 }
+
+class SKSETaskReconcileOverlays final
+{
+public:
+	SKSETaskReconcileOverlays(OverlayInterface::OverlayHandleId targetId, std::uint64_t ticket) :
+		m_targetId(targetId), m_ticket(ticket)
+	{}
+
+	void Run()
+	{
+		g_overlayInterface.RunOverlayWork(m_targetId, m_ticket, false);
+	}
+
+	void Dispose()
+	{
+		delete this;
+	}
+
+private:
+	OverlayInterface::OverlayHandleId m_targetId;
+	std::uint64_t m_ticket;
+};
 
 void OverlayInterface::RemoveOverlays(RE::TESObjectREFR * reference, bool immediate)
 {
-	if(!reference || reference == RE::PlayerCharacter::GetSingleton()) // Cannot remove from player
-		return;
-
-	if (!immediate) {
-		SKEE_AddTask(g_task, new SKSETaskRemoveOverlays(reference));
-	}
-	else {
-		SKSETaskRemoveOverlays(reference).Run();
-	}
-
-	std::lock_guard<std::recursive_mutex> locker(overlays.m_lock);
-	overlays.m_data.erase(reference->formID);
+	RequestOverlayWork(reference, OverlayRequest::Remove, immediate);
 }
 
 void OverlayInterface::AddOverlays(RE::TESObjectREFR * reference, bool immediate)
 {
-	if (!reference || reference == RE::PlayerCharacter::GetSingleton()) // Cannot add to player, already exists
-		return;
-
-	std::lock_guard<std::recursive_mutex> locker(overlays.m_lock);
-	overlays.m_data.insert(reference->formID);
-
-	QueueOverlayBuild(reference, immediate);
+	RequestOverlayWork(reference, OverlayRequest::Add, immediate);
 }
 
 void OverlayInterface::QueueOverlayBuild(RE::TESObjectREFR* reference, bool immediate)
 {
-	if (!reference) // Cannot add to player, already exists
+	RequestOverlayWork(reference, OverlayRequest::Refresh, immediate);
+}
+
+void OverlayInterface::RequestOverlayWork(RE::TESObjectREFR* reference, OverlayRequest request, bool immediate)
+{
+	if (!reference)
 		return;
 
+	const bool isPlayer = reference == RE::PlayerCharacter::GetSingleton();
+	if (isPlayer && request != OverlayRequest::Refresh)
+		return;
+
+	const auto formId = reference->formID;
+	const auto target = reference->CreateRefHandle();
+	const auto targetId = target.native_handle();
+	std::uint64_t ticket;
+	{
+		std::lock_guard locker(overlays.m_lock);
+		// Check the registry at acceptance, so an older Add cannot replace a
+		// newer registration while waiting for the membership lock.
+		if (RE::TESForm::LookupByID(formId) != reference)
+			return;
+
+		auto member = overlays.m_data.find(formId);
+		const bool differentMember = member != overlays.m_data.end() && member->second && member->second != target;
+		switch (request) {
+		case OverlayRequest::Add:
+			overlays.m_data.insert_or_assign(formId, target);
+			break;
+		case OverlayRequest::Remove:
+			if (differentMember)
+				return;
+			if (member != overlays.m_data.end())
+				overlays.m_data.erase(member);
+			break;
+		case OverlayRequest::Refresh:
+			if (isPlayer)
+				break;
+			if (member == overlays.m_data.end() || differentMember)
+				return;
+			member->second = target;
+			break;
+		}
+		if (!target)
+			return;
+
+		// Keep scene work for different references with the same FormID apart.
+		auto& work = m_overlayWork[targetId];
+		ticket = work.ticket = ++m_overlayWorkTicket;
+		work.formId = formId;
+		work.action = request == OverlayRequest::Remove ? OverlayAction::Detach : OverlayAction::Build;
+		work.resume = OverlayResume::None;
+		work.target = target;
+	}
+	m_overlayWorkChanged.notify_all();
+
+	// SKSE can hold its queue lock while running tasks. Submit without m_lock.
 	if (!immediate) {
-		SKEE_AddTask(g_task, new SKSETaskUpdateOverlays(reference));
+		SKEE_AddTask(g_task, new SKSETaskReconcileOverlays(targetId, ticket));
 	}
 	else {
-		SKSETaskUpdateOverlays(reference).Run();
+		RunOverlayWork(targetId, ticket, true);
 	}
+}
+
+void OverlayInterface::RunOverlayWork(OverlayHandleId targetId, std::uint64_t ticket, bool immediate)
+{
+	const auto caller = std::this_thread::get_id();
+	std::unique_lock lock(overlays.m_lock);
+	auto it = m_overlayWork.end();
+	for (;;) {
+		it = m_overlayWork.find(targetId);
+		if (it == m_overlayWork.end() || it->second.ticket != ticket)
+			return;
+		auto& work = it->second;
+		if (work.runner == std::thread::id{}) {
+			work.runner = caller;
+			break;
+		}
+		if (immediate && work.runner == caller) {
+			// A callback cannot wait for the scene operation that called it.
+			work.resume = OverlayResume::Inline;
+			return;
+		}
+		if (!immediate || overlayInstallCallbackDepth != 0 || skee::DeferredTaskSubmission::InLockedBatch()) {
+			// Do not wait under the SKSE queue, install-callback or actor-update lock.
+			// The active caller republishes this ticket to SKSE.
+			work.resume = OverlayResume::Queue;
+			return;
+		}
+		m_overlayWorkChanged.wait(lock);
+	}
+
+	std::exception_ptr failure;
+	do {
+		const auto action = it->second.action;
+		const auto target = it->second.target;
+		const auto member = overlays.m_data.find(it->second.formId);
+		const bool registered = member != overlays.m_data.end() && (!member->second || member->second == target);
+		it->second.ticket = 0;
+		it->second.resume = OverlayResume::None;
+		lock.unlock();
+		try {
+			// Keep the accepted reference alive through every slot mutation.
+			auto resolved = target ? target.get() : RE::NiPointer<RE::TESObjectREFR>{};
+			auto* reference = resolved.get();
+			const bool isPlayer = reference == RE::PlayerCharacter::GetSingleton();
+			if (reference && (isPlayer ? action != OverlayAction::Detach : (action == OverlayAction::Build) == registered)) {
+				if (action == OverlayAction::Build) {
+					UpdateOverlayNodes(reference);
+				} else if (action == OverlayAction::Reset) {
+					SKSETaskRevertOverlays(reference, true, OverlayResetScope::PreviousMember).Run(reference);
+				} else {
+					DetachOverlayNodes(reference);
+				}
+			}
+		} catch (...) {
+			if (!failure)
+				failure = std::current_exception();
+		}
+		lock.lock();
+		// Revert keeps running entries, and requests can rehash the map.
+		it = m_overlayWork.find(targetId);
+	} while (it->second.resume == OverlayResume::Inline);
+
+	const auto retry = it->second.resume == OverlayResume::Queue ? it->second.ticket : 0;
+	if (it->second.ticket == 0) {
+		m_overlayWork.erase(it);
+	} else {
+		it->second.runner = {};
+		it->second.resume = OverlayResume::None;
+	}
+	lock.unlock();
+	m_overlayWorkChanged.notify_all();
+	if (retry != 0)
+		SKEE_AddTask(g_task, new SKSETaskReconcileOverlays(targetId, retry));
+	if (failure)
+		std::rethrow_exception(failure);
 }
 
 void OverlayInterface::Revert()
 {
-	std::lock_guard<std::recursive_mutex> locker(overlays.m_lock);
-	for (auto & formId : overlays.m_data) {
-		RE::TESForm* form = RE::TESForm::LookupByID(formId);
-		if (form && form->IsActor())
-		{
-			RevertOverlays(static_cast<RE::TESObjectREFR*>(form), true);
+	std::vector<std::pair<OverlayHandleId, std::uint64_t>> resets;
+	{
+		std::lock_guard locker(overlays.m_lock);
+		for (auto it = m_overlayWork.begin(); it != m_overlayWork.end();) {
+			auto& work = it->second;
+			// Revert can replace a pending build, but the actor's membership
+			// may already be gone when a detach or reset is still queued.
+			if (work.ticket != 0 && work.action != OverlayAction::Build) {
+				++it;
+			} else if (work.runner == std::thread::id{}) {
+				it = m_overlayWork.erase(it);
+			} else {
+				work.ticket = 0;
+				work.resume = OverlayResume::None;
+				++it;
+			}
 		}
+		resets.reserve(overlays.m_data.size());
+		for (const auto& [formId, target] : overlays.m_data) {
+			if (!target)
+				continue;
+			const auto targetId = target.native_handle();
+			auto& work = m_overlayWork[targetId];
+			work.ticket = ++m_overlayWorkTicket;
+			work.formId = formId;
+			work.action = OverlayAction::Reset;
+			work.resume = OverlayResume::None;
+			work.target = target;
+			resets.emplace_back(targetId, work.ticket);
+		}
+		overlays.m_data.clear();
 	}
-	overlays.m_data.clear();
+	m_overlayWorkChanged.notify_all();
+
+	for (const auto& [targetId, ticket] : resets) {
+		SKEE_AddTask(g_task, new SKSETaskReconcileOverlays(targetId, ticket));
+	}
+}
+
+void OverlayInterface::BeginSaveLoad()
+{
+	std::lock_guard locker(overlays.m_lock);
+	m_membersBeforeSaveLoad.clear();
+	if (!g_playerOnly)
+		return;
+
+	m_membersBeforeSaveLoad.reserve(overlays.m_data.size());
+	for (const auto& [formId, target] : overlays.m_data) {
+		if (target)
+			m_membersBeforeSaveLoad.emplace_back(formId, target);
+	}
+}
+
+void OverlayInterface::FinishSaveLoad(bool loaded)
+{
+	std::vector<std::pair<OverlayHandleId, std::uint64_t>> detaches;
+	{
+		std::lock_guard locker(overlays.m_lock);
+		// In the all-actors mode, an absent membership row is not a removal.
+		if (!loaded || !g_playerOnly) {
+			m_membersBeforeSaveLoad.clear();
+			return;
+		}
+
+		for (const auto& [formId, target] : m_membersBeforeSaveLoad) {
+			auto member = overlays.m_data.find(formId);
+			// An unbound restored row still represents saved membership.
+			if (member != overlays.m_data.end() && (!member->second || member->second == target))
+				continue;
+
+			const auto targetId = target.native_handle();
+			auto& work = m_overlayWork[targetId];
+			if (work.ticket != 0 && work.action == OverlayAction::Detach)
+				continue;
+
+			work.ticket = ++m_overlayWorkTicket;
+			work.formId = formId;
+			work.action = OverlayAction::Detach;
+			work.resume = OverlayResume::None;
+			work.target = target;
+			detaches.emplace_back(targetId, work.ticket);
+		}
+		m_membersBeforeSaveLoad.clear();
+	}
+
+	if (detaches.empty())
+		return;
+
+	m_overlayWorkChanged.notify_all();
+	SKSE::log::info("Overlay save load: queued retained-scene cleanup for {} former NPC members", detaches.size());
+	for (const auto& [targetId, ticket] : detaches) {
+		SKEE_AddTask(g_task, new SKSETaskReconcileOverlays(targetId, ticket));
+	}
 }
 
 std::string & OverlayInterface::GetDefaultTexture()
@@ -956,7 +1217,7 @@ void OverlayHolder::Save(SKSE::SerializationInterface * intfc, std::uint32_t kVe
 			SKSE::log::error("{} - Failed to open record", __FUNCTION__);
 		}
 
-		std::uint64_t handle = (*it);
+		std::uint64_t handle = it->first;
 		intfc->WriteRecordData(&handle, sizeof(handle));
 	}
 }
@@ -981,14 +1242,20 @@ bool OverlayHolder::Load(SKSE::SerializationInterface * intfc, std::uint32_t kVe
 	}
 
 	std::uint32_t formId = newHandle & 0xFFFFFFFF;
+	auto* form = RE::TESForm::LookupByID(formId);
+	auto* actor = form ? form->As<RE::Actor>() : nullptr;
+	auto target = actor ? actor->CreateRefHandle() : RE::ObjectRefHandle{};
 
 #ifdef _DEBUG
 	SKSE::log::debug("{} - Loading overlay for %016llX", __FUNCTION__, newHandle);
 #endif
 
-	std::lock_guard<std::recursive_mutex> locker(m_lock);
-	m_data.insert(formId);
+	{
+		std::lock_guard<std::recursive_mutex> locker(m_lock);
+		m_data.insert_or_assign(formId, target);
+	}
 
+	// FlushLocked can request overlay work while holding the actor-update lock.
 	g_actorUpdateManager.AddOverlayUpdate(formId);
 
 	return error;
@@ -1007,9 +1274,33 @@ bool OverlayInterface::Load(SKSE::SerializationInterface * intfc, std::uint32_t 
 	return overlays.Load(intfc, kVersion);
 }
 
+bool OverlayInterface::BindOverlayActorOnAttach(RE::TESObjectREFR* reference)
+{
+	if (!reference)
+		return false;
+	if (reference == RE::PlayerCharacter::GetSingleton())
+		return true;
+
+	RE::ObjectRefHandle target;
+	{
+		std::lock_guard locker(overlays.m_lock);
+		auto it = overlays.m_data.find(reference->formID);
+		if (it == overlays.m_data.end())
+			return false;
+		// A saved reference can be unavailable until its first 3D attachment.
+		if (!it->second) {
+			if (RE::TESForm::LookupByID(reference->formID) != reference)
+				return false;
+			it->second = reference->CreateRefHandle();
+		}
+		target = it->second;
+	}
+	return !target || target.get().get() == reference;
+}
+
 void OverlayInterface::OnAttach(RE::TESObjectREFR * refr, RE::TESObjectARMO * armor, RE::TESObjectARMA * addon, RE::NiAVObject * object, bool isFirstPerson, RE::NiNode * skeleton, RE::NiNode * root)
 {
-	if ((refr == RE::PlayerCharacter::GetSingleton() && g_playerOnly) || !g_playerOnly || HasOverlays(refr))
+	if (refr && (BindOverlayActorOnAttach(refr) || !g_playerOnly))
 	{
 		if (g_actorUpdateManager.isReverting() || g_actorUpdateManager.isNewGame())
 		{
@@ -1027,9 +1318,9 @@ void OverlayInterface::OnAttach(RE::TESObjectREFR * refr, RE::TESObjectARMO * ar
 void OverlayInterface::Visit(std::function<void(std::uint32_t)> visitor)
 {
 	std::lock_guard<std::recursive_mutex> locker(overlays.m_lock);
-	for(auto overlay : overlays.m_data)
+	for(const auto& overlay : overlays.m_data)
 	{
-		visitor(overlay);
+		visitor(overlay.first);
 	}
 }
 
@@ -1040,203 +1331,152 @@ void OverlayInterface::PrintDiagnostics()
 	Console_Print("\t%llu actors with overlays", overlays.m_data.size());
 }
 
-void SKSETaskUpdateOverlays::Run()
+void OverlayInterface::UpdateOverlayNodes(RE::TESObjectREFR* reference)
 {
-	if (g_enableOverlays)
+	if (!g_enableOverlays)
+		return;
+
+	// Body
+	for (std::uint32_t i = 0; i < g_numBodyOverlays; i++)
 	{
-		RE::TESForm* form = RE::TESForm::LookupByID(m_formId);
-		RE::TESObjectREFR* reference = form ? form->As<RE::TESObjectREFR>() : nullptr;
-		if (reference && g_overlayInterface.HasOverlays(reference))
-		{
-			// Body
-			for (std::uint32_t i = 0; i < g_numBodyOverlays; i++)
-			{
-				auto nodeName = std::format(BODY_NODE, i);
-				SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-				SKSETaskInstallOverlay(reference, nodeName.c_str(), BODY_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody).Run();
-			}
-			for (std::uint32_t i = 0; i < g_numSpellBodyOverlays; i++)
-			{
-				auto nodeName = std::format(BODY_NODE_SPELL, i);
-				SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-				SKSETaskInstallOverlay(reference, nodeName.c_str(), BODY_MAGIC_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody).Run();
-			}
-
-			// Hand
-			for (std::uint32_t i = 0; i < g_numHandOverlays; i++)
-			{
-				auto nodeName = std::format(HAND_NODE, i);
-				SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-				SKSETaskInstallOverlay(reference, nodeName.c_str(), HAND_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands).Run();
-			}
-			for (std::uint32_t i = 0; i < g_numSpellHandOverlays; i++)
-			{
-				auto nodeName = std::format(HAND_NODE_SPELL, i);
-				SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-				SKSETaskInstallOverlay(reference, nodeName.c_str(), HAND_MAGIC_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands).Run();
-			}
-
-			// Feet
-			for (std::uint32_t i = 0; i < g_numFeetOverlays; i++)
-			{
-				auto nodeName = std::format(FEET_NODE, i);
-				SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-				SKSETaskInstallOverlay(reference, nodeName.c_str(), FEET_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet).Run();
-			}
-			for (std::uint32_t i = 0; i < g_numSpellFeetOverlays; i++)
-			{
-				auto nodeName = std::format(FEET_NODE_SPELL, i);
-				SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-				SKSETaskInstallOverlay(reference, nodeName.c_str(), FEET_MAGIC_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet).Run();
-			}
-
-			// Face
-			if (g_enableFaceOverlays)
-			{
-				for (std::uint32_t i = 0; i < g_numFaceOverlays; i++)
-				{
-					auto nodeName = std::format(FACE_NODE, i);
-					SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-					SKSETaskInstallFaceOverlay(reference, nodeName.c_str(), FACE_MESH, RE::BGSHeadPart::HeadPartType::kFace, RE::BSShaderMaterial::Feature::kFaceGen).Run();
-				}
-				for (std::uint32_t i = 0; i < g_numSpellFaceOverlays; i++)
-				{
-					auto nodeName = std::format(FACE_NODE_SPELL, i);
-					SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-					SKSETaskInstallFaceOverlay(reference, nodeName.c_str(), FACE_MAGIC_MESH, RE::BGSHeadPart::HeadPartType::kFace, RE::BSShaderMaterial::Feature::kFaceGen).Run();
-				}
-			}
-		}
+		auto nodeName = std::format(BODY_NODE, i);
+		SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run(reference);
+		SKSETaskInstallOverlay(reference, nodeName.c_str(), BODY_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody).Run(reference);
 	}
-}
-
-void SKSETaskUpdateOverlays::Dispose()
-{
-	delete this;
-}
-
-SKSETaskUpdateOverlays::SKSETaskUpdateOverlays(RE::TESObjectREFR* refr)
-{
-	m_formId = refr->formID;
-}
-
-void SKSETaskRemoveOverlays::Run()
-{
-	RE::TESForm* form = RE::TESForm::LookupByID(m_formId);
-	RE::TESObjectREFR* reference = form ? form->As<RE::TESObjectREFR>() : nullptr;
-	if (reference)
+	for (std::uint32_t i = 0; i < g_numSpellBodyOverlays; i++)
 	{
-		// Body
-		for (std::uint32_t i = 0; i < g_numBodyOverlays; i++)
-		{
-			auto nodeName = std::format(BODY_NODE, i);
-			SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-		}
-		for (std::uint32_t i = 0; i < g_numSpellBodyOverlays; i++)
-		{
-			auto nodeName = std::format(BODY_NODE_SPELL, i);
-			SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-		}
+		auto nodeName = std::format(BODY_NODE_SPELL, i);
+		SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run(reference);
+		SKSETaskInstallOverlay(reference, nodeName.c_str(), BODY_MAGIC_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody).Run(reference);
+	}
 
-		// Hand
-		for (std::uint32_t i = 0; i < g_numHandOverlays; i++)
-		{
-			auto nodeName = std::format(HAND_NODE, i);
-			SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-		}
-		for (std::uint32_t i = 0; i < g_numSpellHandOverlays; i++)
-		{
-			auto nodeName = std::format(HAND_NODE_SPELL, i);
-			SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-		}
+	// Hand
+	for (std::uint32_t i = 0; i < g_numHandOverlays; i++)
+	{
+		auto nodeName = std::format(HAND_NODE, i);
+		SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run(reference);
+		SKSETaskInstallOverlay(reference, nodeName.c_str(), HAND_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands).Run(reference);
+	}
+	for (std::uint32_t i = 0; i < g_numSpellHandOverlays; i++)
+	{
+		auto nodeName = std::format(HAND_NODE_SPELL, i);
+		SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run(reference);
+		SKSETaskInstallOverlay(reference, nodeName.c_str(), HAND_MAGIC_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands).Run(reference);
+	}
 
-		// Feet
-		for (std::uint32_t i = 0; i < g_numFeetOverlays; i++)
-		{
-			auto nodeName = std::format(FEET_NODE, i);
-			SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-		}
-		for (std::uint32_t i = 0; i < g_numSpellFeetOverlays; i++)
-		{
-			auto nodeName = std::format(FEET_NODE_SPELL, i);
-			SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
-		}
+	// Feet
+	for (std::uint32_t i = 0; i < g_numFeetOverlays; i++)
+	{
+		auto nodeName = std::format(FEET_NODE, i);
+		SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run(reference);
+		SKSETaskInstallOverlay(reference, nodeName.c_str(), FEET_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet).Run(reference);
+	}
+	for (std::uint32_t i = 0; i < g_numSpellFeetOverlays; i++)
+	{
+		auto nodeName = std::format(FEET_NODE_SPELL, i);
+		SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run(reference);
+		SKSETaskInstallOverlay(reference, nodeName.c_str(), FEET_MAGIC_MESH, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet).Run(reference);
+	}
 
-		// Face
+	// Face
+	if (g_enableFaceOverlays)
+	{
 		for (std::uint32_t i = 0; i < g_numFaceOverlays; i++)
 		{
 			auto nodeName = std::format(FACE_NODE, i);
-			SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
+			SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run(reference);
+			SKSETaskInstallFaceOverlay(reference, nodeName.c_str(), FACE_MESH, RE::BGSHeadPart::HeadPartType::kFace, RE::BSShaderMaterial::Feature::kFaceGen).Run(reference);
 		}
 		for (std::uint32_t i = 0; i < g_numSpellFaceOverlays; i++)
 		{
 			auto nodeName = std::format(FACE_NODE_SPELL, i);
-			SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run();
+			SKSETaskUninstallOverlay(reference, nodeName.c_str()).Run(reference);
+			SKSETaskInstallFaceOverlay(reference, nodeName.c_str(), FACE_MAGIC_MESH, RE::BGSHeadPart::HeadPartType::kFace, RE::BSShaderMaterial::Feature::kFaceGen).Run(reference);
 		}
 	}
 }
 
-void SKSETaskRemoveOverlays::Dispose()
+void OverlayInterface::DetachOverlayNodes(RE::TESObjectREFR* reference)
 {
-	delete this;
-}
+	auto* actor = reference->As<RE::Actor>();
+	if (!actor)
+		return;
 
-SKSETaskRemoveOverlays::SKSETaskRemoveOverlays(RE::TESObjectREFR* refr)
-{
-	m_formId = refr->formID;
+	// Explicit removal has already cleared membership. The uninstall task used
+	// by a refresh requires membership, so detach these slots directly.
+	VisitSkeletalRoots(actor, [&](RE::NiNode* root, bool) {
+		auto uninstall = [&](const char* format, std::uint32_t count) {
+			for (std::uint32_t i = 0; i < count; ++i) {
+				auto nodeName = std::vformat(format, std::make_format_args(i));
+				UninstallOverlay(nodeName.c_str(), actor, root);
+			}
+		};
+		uninstall(BODY_NODE, g_numBodyOverlays);
+		uninstall(BODY_NODE_SPELL, g_numSpellBodyOverlays);
+		uninstall(HAND_NODE, g_numHandOverlays);
+		uninstall(HAND_NODE_SPELL, g_numSpellHandOverlays);
+		uninstall(FEET_NODE, g_numFeetOverlays);
+		uninstall(FEET_NODE_SPELL, g_numSpellFeetOverlays);
+		uninstall(FACE_NODE, g_numFaceOverlays);
+		uninstall(FACE_NODE_SPELL, g_numSpellFaceOverlays);
+	});
 }
 
 void SKSETaskRevertOverlays::Run()
 {
 	RE::TESForm* form = RE::TESForm::LookupByID(m_formId);
-	RE::TESObjectREFR* reference = form ? form->As<RE::TESObjectREFR>() : nullptr;
+	Run(form ? form->As<RE::TESObjectREFR>() : nullptr);
+}
+
+void SKSETaskRevertOverlays::Run(RE::TESObjectREFR* reference)
+{
 	if (reference)
 	{
 		for (std::uint32_t i = 0; i < g_numBodyOverlays; i++)
 		{
 			auto nodeName = std::format(BODY_NODE, i);
-			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, m_resetDiffuse).Run();
+			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, m_resetDiffuse, m_scope).Run(reference);
 		}
 		for (std::uint32_t i = 0; i < g_numSpellBodyOverlays; i++)
 		{
 			auto nodeName = std::format(BODY_NODE_SPELL, i);
-			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, m_resetDiffuse).Run();
+			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kBody, m_resetDiffuse, m_scope).Run(reference);
 		}
 
 		// Hand
 		for (std::uint32_t i = 0; i < g_numHandOverlays; i++)
 		{
 			auto nodeName = std::format(HAND_NODE, i);
-			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, m_resetDiffuse).Run();
+			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, m_resetDiffuse, m_scope).Run(reference);
 		}
 		for (std::uint32_t i = 0; i < g_numSpellHandOverlays; i++)
 		{
 			auto nodeName = std::format(HAND_NODE_SPELL, i);
-			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, m_resetDiffuse).Run();
+			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kHands, m_resetDiffuse, m_scope).Run(reference);
 		}
 
 		// Feet
 		for (std::uint32_t i = 0; i < g_numFeetOverlays; i++)
 		{
 			auto nodeName = std::format(FEET_NODE, i);
-			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, m_resetDiffuse).Run();
+			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, m_resetDiffuse, m_scope).Run(reference);
 		}
 		for (std::uint32_t i = 0; i < g_numSpellFeetOverlays; i++)
 		{
 			auto nodeName = std::format(FEET_NODE_SPELL, i);
-			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, m_resetDiffuse).Run();
+			SKSETaskRevertOverlay(reference, nodeName.c_str(), (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, (std::uint32_t)RE::BGSBipedObjectForm::BipedObjectSlot::kFeet, m_resetDiffuse, m_scope).Run(reference);
 		}
 
 		// Face
 		for (std::uint32_t i = 0; i < g_numFaceOverlays; i++)
 		{
 			auto nodeName = std::format(FACE_NODE, i);
-			SKSETaskRevertFaceOverlay(reference, nodeName.c_str(), RE::BGSHeadPart::HeadPartType::kFace, RE::BSShaderMaterial::Feature::kFaceGen, m_resetDiffuse).Run();
+			SKSETaskRevertFaceOverlay(reference, nodeName.c_str(), RE::BGSHeadPart::HeadPartType::kFace, RE::BSShaderMaterial::Feature::kFaceGen, m_resetDiffuse, m_scope).Run(reference);
 		}
 		for (std::uint32_t i = 0; i < g_numSpellFaceOverlays; i++)
 		{
 			auto nodeName = std::format(FACE_NODE_SPELL, i);
-			SKSETaskRevertFaceOverlay(reference, nodeName.c_str(), RE::BGSHeadPart::HeadPartType::kFace, RE::BSShaderMaterial::Feature::kFaceGen, m_resetDiffuse).Run();
+			SKSETaskRevertFaceOverlay(reference, nodeName.c_str(), RE::BGSHeadPart::HeadPartType::kFace, RE::BSShaderMaterial::Feature::kFaceGen, m_resetDiffuse, m_scope).Run(reference);
 		}
 	}
 }
@@ -1246,8 +1486,9 @@ void SKSETaskRevertOverlays::Dispose()
 	delete this;
 }
 
-SKSETaskRevertOverlays::SKSETaskRevertOverlays(RE::TESObjectREFR* refr, bool resetDiffuse)
+SKSETaskRevertOverlays::SKSETaskRevertOverlays(RE::TESObjectREFR* refr, bool resetDiffuse, OverlayResetScope scope)
 {
 	m_formId = refr->formID;
 	m_resetDiffuse = resetDiffuse;
+	m_scope = scope;
 }

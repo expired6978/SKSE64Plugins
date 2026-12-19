@@ -14,8 +14,11 @@
 #include <RE/T/TESObjectARMO.h>
 #include <RE/T/TESObjectREFR.h>
 
-#include <unordered_set>
+#include <condition_variable>
+#include <thread>
+#include <unordered_map>
 #include <functional>
+#include <vector>
 
 #define FACE_NODE "Face [Ovl{}]"
 #define FACE_NODE_SPELL "Face [SOvl{}]"
@@ -42,40 +45,49 @@
 #define FEET_MESH "meshes\\actors\\character\\character assets\\feet_overlay.nif"
 #define FEET_MAGIC_MESH "meshes\\actors\\character\\character assets\\feet_magicoverlay.nif"
 
+enum class OverlayResetScope { CurrentMember, PreviousMember };
+
 class SKSETaskRevertOverlay : public SKSE::Impl::TaskDelegate
 {
 public:
 	virtual void Run();
+	void Run(RE::TESObjectREFR* reference);
 	virtual void Dispose();
 
-	SKSETaskRevertOverlay(RE::TESObjectREFR * refr, RE::BSFixedString nodeName, std::uint32_t armorMask, std::uint32_t addonMask, bool resetDiffuse);
+	SKSETaskRevertOverlay(RE::TESObjectREFR * refr, RE::BSFixedString nodeName, std::uint32_t armorMask, std::uint32_t addonMask, bool resetDiffuse,
+		OverlayResetScope scope = OverlayResetScope::CurrentMember);
 
 	std::uint32_t			m_formId;
 	RE::BSFixedString	m_nodeName;
 	std::uint32_t			m_armorMask;
 	std::uint32_t			m_addonMask;
 	bool			m_resetDiffuse;
+	OverlayResetScope	m_scope;
 };
 
 class SKSETaskRevertFaceOverlay : public SKSE::Impl::TaskDelegate
 {
 public:
 	virtual void Run();
+	void Run(RE::TESObjectREFR* reference);
 	virtual void Dispose();
 
-	SKSETaskRevertFaceOverlay(RE::TESObjectREFR * refr, RE::BSFixedString nodeName, RE::BGSHeadPart::HeadPartType partType, RE::BSShaderMaterial::Feature shaderType, bool resetDiffuse);
+	SKSETaskRevertFaceOverlay(RE::TESObjectREFR * refr, RE::BSFixedString nodeName, RE::BGSHeadPart::HeadPartType partType, RE::BSShaderMaterial::Feature shaderType, bool resetDiffuse,
+		OverlayResetScope scope = OverlayResetScope::CurrentMember);
 
 	std::uint32_t			m_formId;
 	RE::BSFixedString	m_nodeName;
 	RE::BGSHeadPart::HeadPartType	m_partType;
 	RE::BSShaderMaterial::Feature	m_shaderType;
 	bool			m_resetDiffuse;
+	OverlayResetScope	m_scope;
 };
 
 class SKSETaskInstallFaceOverlay : public SKSE::Impl::TaskDelegate
 {
 public:
 	virtual void Run();
+	void Run(RE::TESObjectREFR* reference);
 	virtual void Dispose();
 
 	SKSETaskInstallFaceOverlay(RE::TESObjectREFR * refr, RE::BSFixedString nodeName, RE::BSFixedString overlayPath, RE::BGSHeadPart::HeadPartType partType, RE::BSShaderMaterial::Feature shaderType);
@@ -91,6 +103,7 @@ class SKSETaskInstallOverlay : public SKSE::Impl::TaskDelegate
 {
 public:
 	virtual void Run();
+	void Run(RE::TESObjectREFR* reference);
 	virtual void Dispose();
 
 	SKSETaskInstallOverlay(RE::TESObjectREFR * refr, RE::BSFixedString nodeName, RE::BSFixedString overlayPath, std::uint32_t armorMask, std::uint32_t addonMask);
@@ -106,6 +119,7 @@ class SKSETaskModifyOverlay : public SKSE::Impl::TaskDelegate
 {
 public:
 	virtual void Run();
+	void Run(RE::TESObjectREFR* reference);
 	virtual void Dispose();
 	virtual void Modify(RE::TESObjectREFR * reference, RE::NiAVObject * targetNode, RE::NiNode * parent) = 0;
 
@@ -123,44 +137,22 @@ public:
 	SKSETaskUninstallOverlay(RE::TESObjectREFR * refr, RE::BSFixedString nodeName) : SKSETaskModifyOverlay(refr, nodeName){};
 };
 
-class SKSETaskUpdateOverlays : public SKSE::Impl::TaskDelegate
-{
-public:
-	virtual void Run();
-	virtual void Dispose();
-
-	SKSETaskUpdateOverlays(RE::TESObjectREFR* refr);
-	
-private:
-	std::uint32_t	m_formId;
-};
-
-class SKSETaskRemoveOverlays : public SKSE::Impl::TaskDelegate
-{
-public:
-	virtual void Run();
-	virtual void Dispose();
-
-	SKSETaskRemoveOverlays(RE::TESObjectREFR* refr);
-
-private:
-	std::uint32_t	m_formId;
-};
-
 class SKSETaskRevertOverlays : public SKSE::Impl::TaskDelegate
 {
 public:
 	virtual void Run();
+	void Run(RE::TESObjectREFR* reference);
 	virtual void Dispose();
 
-	SKSETaskRevertOverlays(RE::TESObjectREFR* refr, bool resetDiffuse);
+	SKSETaskRevertOverlays(RE::TESObjectREFR* refr, bool resetDiffuse, OverlayResetScope scope = OverlayResetScope::CurrentMember);
 
 private:
 	std::uint32_t	m_formId;
 	bool	m_resetDiffuse;
+	OverlayResetScope m_scope;
 };
 
-class OverlayHolder : public SafeDataHolder<std::unordered_set<std::uint32_t>>
+class OverlayHolder : public SafeDataHolder<std::unordered_map<RE::FormID, RE::ObjectRefHandle>>
 {
 public:
 	void Save(SKSE::SerializationInterface * intfc, std::uint32_t kVersion);
@@ -185,6 +177,8 @@ public:
 	void Save(SKSE::SerializationInterface * intfc, std::uint32_t kVersion);
 	bool Load(SKSE::SerializationInterface * intfc, std::uint32_t kVersion);
 	virtual void Revert() override;
+	void BeginSaveLoad();
+	void FinishSaveLoad(bool loaded);
 
 	virtual bool HasOverlays(RE::TESObjectREFR * reference) override;
 	virtual void AddOverlays(RE::TESObjectREFR * reference, bool immediate = false) override;
@@ -227,9 +221,36 @@ public:
 	void PrintDiagnostics();
 
 private:
+	friend class SKSETaskReconcileOverlays;
+
+	enum class OverlayRequest { Add, Remove, Refresh };
+	enum class OverlayAction { Build, Detach, Reset };
+	enum class OverlayResume { None, Inline, Queue };
+	using OverlayHandleId = RE::ObjectRefHandle::native_handle_type;
+
+	struct OverlayWork {
+		std::uint64_t ticket = 0;
+		RE::FormID formId = 0;
+		OverlayAction action = OverlayAction::Build;
+		OverlayResume resume = OverlayResume::None;
+		std::thread::id runner;
+		RE::ObjectRefHandle target;
+	};
+
+	void RequestOverlayWork(RE::TESObjectREFR* reference, OverlayRequest request, bool immediate);
+	void RunOverlayWork(OverlayHandleId targetId, std::uint64_t ticket, bool immediate);
+	void UpdateOverlayNodes(RE::TESObjectREFR* reference);
+	void DetachOverlayNodes(RE::TESObjectREFR* reference);
+	bool BindOverlayActorOnAttach(RE::TESObjectREFR* reference);
+
 	std::string defaultTexture;
 	OverlayHolder overlays;
 	OverlayCallbackHolder m_callbacks;
+	// Protected by overlays.m_lock. Keep entries only while scene work is outstanding.
+	std::unordered_map<OverlayHandleId, OverlayWork> m_overlayWork;
+	std::uint64_t m_overlayWorkTicket = 0;
+	std::condition_variable_any m_overlayWorkChanged;
+	std::vector<std::pair<RE::FormID, RE::ObjectRefHandle>> m_membersBeforeSaveLoad;
 
 	// Inherited via IAddonAttachmentInterface
 	virtual void OnAttach(RE::TESObjectREFR * refr, RE::TESObjectARMO * armor, RE::TESObjectARMA * addon, RE::NiAVObject * object, bool isFirstPerson, RE::NiNode * skeleton, RE::NiNode * root) override;
