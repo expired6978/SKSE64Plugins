@@ -1426,17 +1426,20 @@ void NIOVTaskUpdateSkinPartition::Run()
 		}
 	}
 
-	// WRITE_DISCARD may fail after an earlier upload. If the clone borrows a
-	// live GPU buffer, finish all fallible work on replacements before rebinding.
-	if (!rebound && m_geometry) {
+	// WRITE_DISCARD may fail after an earlier upload. Check the partition that
+	// is visible through this skin even for callers without a geometry snapshot.
+	if (!rebound && currentPartition) {
 		const bool mayMap = first.desc.usage == D3D11_USAGE_DYNAMIC ||
 			(!m_copyGPU && std::any_of(uploads.begin(), uploads.end(), [](const auto& upload) {
 				return upload.desc.usage == D3D11_USAGE_DYNAMIC;
 			}));
-		bool aliasesLiveBuffer = false;
+		// If the live partition's range is invalid, treat aliasing as unknown
+		// and stage before writing to any potentially visible buffers.
+		bool aliasesLiveBuffer = mayMap && currentPartition->numPartitions > currentPartition->partitions.size();
 		for (std::uint32_t p = 0; mayMap && !aliasesLiveBuffer && p < currentPartition->numPartitions; ++p) {
-			const auto* liveBuffer = currentPartition->partitions[p].buffData->vertexBuffer;
-			aliasesLiveBuffer = std::any_of(uploads.begin(), uploads.end(), [liveBuffer](const auto& upload) {
+			const auto* liveShape = currentPartition->partitions[p].buffData;
+			const auto* liveBuffer = liveShape ? liveShape->vertexBuffer : nullptr;
+			aliasesLiveBuffer = liveBuffer && std::any_of(uploads.begin(), uploads.end(), [liveBuffer](const auto& upload) {
 				return liveBuffer == upload.buffer;
 			});
 		}

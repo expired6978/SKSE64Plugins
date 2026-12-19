@@ -1,0 +1,227 @@
+#include "BodyMorphDispatchPolicy.h"
+
+#include <algorithm>
+#include <bit>
+#include <cassert>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace REX::W32
+{
+	enum Usage { D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC };
+	constexpr unsigned D3D11_CPU_ACCESS_WRITE = 1;
+	constexpr unsigned D3D11_BIND_VERTEX_BUFFER = 1;
+	enum { D3D11_MAP_WRITE_DISCARD };
+
+	struct D3D11_BUFFER_DESC
+	{
+		Usage usage{};
+		unsigned cpuAccessFlags{}, bindFlags{}, miscFlags{}, structureByteStride{}, byteWidth{};
+	};
+	struct D3D11_SUBRESOURCE_DATA { const void* sysMem{}; unsigned sysMemPitch{}; };
+	struct D3D11_MAPPED_SUBRESOURCE { void* data{}; };
+
+	struct ID3D11Buffer
+	{
+		D3D11_BUFFER_DESC desc;
+		std::uint8_t value;
+		void GetDesc(D3D11_BUFFER_DESC* result) const { *result = desc; }
+		void AddRef() {}
+		void Release() {}
+	};
+
+	struct ID3D11Device
+	{
+		std::vector<std::unique_ptr<ID3D11Buffer>> buffers;
+		unsigned attempts{};
+		unsigned failCreate{};
+
+		int CreateBuffer(const D3D11_BUFFER_DESC* desc, const D3D11_SUBRESOURCE_DATA* data, ID3D11Buffer** out)
+		{
+			if (++attempts == failCreate) {
+				return -1;
+			}
+			buffers.push_back(std::make_unique<ID3D11Buffer>(*desc, *static_cast<const std::uint8_t*>(data->sysMem)));
+			*out = buffers.back().get();
+			return 0;
+		}
+	};
+
+	struct ID3D11DeviceContext
+	{
+		bool failMap{};
+		unsigned writes{};
+
+		int Map(ID3D11Buffer* target, unsigned, int, unsigned, D3D11_MAPPED_SUBRESOURCE* mapped)
+		{
+			if (failMap) {
+				return -1;
+			}
+			++writes;
+			mapped->data = &target->value;
+			return 0;
+		}
+		void Unmap(ID3D11Buffer*, unsigned) {}
+		void CopyResource(ID3D11Buffer* target, ID3D11Buffer* source) { ++writes; target->value = source->value; }
+		void UpdateSubresource(ID3D11Buffer* target, unsigned, void*, const void* data, unsigned, unsigned)
+		{
+			++writes;
+			target->value = *static_cast<const std::uint8_t*>(data);
+		}
+	};
+
+	// ID3D11Device owns the fake buffers for the duration of the test.
+	template <class T>
+	struct ComPtr
+	{
+		T* value{};
+		T* Get() const { return value; }
+		T** ReleaseAndGetAddressOf() { return &value; }
+	};
+}
+
+namespace RE
+{
+	template <class T>
+	struct NiPointer
+	{
+		T* value{};
+		T* get() const { return value; }
+		T* operator->() const { return value; }
+		T& operator*() const { return *value; }
+		explicit operator bool() const { return value != nullptr; }
+	};
+
+	struct Descriptor
+	{
+		std::uint64_t size{ 1 };
+		unsigned GetSize() const { return static_cast<unsigned>(size); }
+	};
+	struct ShapeBuffer
+	{
+		Descriptor vertexDesc;
+		const std::uint8_t* rawVertexData{};
+		REX::W32::ID3D11Buffer* vertexBuffer{};
+	};
+	struct Partition { Descriptor vertexDesc; ShapeBuffer* buffData{}; };
+	struct NiSkinPartition
+	{
+		std::uint32_t vertexCount{ 1 }, numPartitions{ 2 };
+		std::vector<Partition> partitions;
+	};
+	struct NiSkinInstance
+	{
+		NiPointer<NiSkinPartition> skinPartition;
+		std::mutex lock;
+	};
+	struct NiBinaryExtraData { void* data{}; };
+	struct BSGeometry
+	{
+		NiPointer<NiSkinInstance> skinInstance;
+		NiBinaryExtraData* GetExtraData(const char*) const { return nullptr; }
+	};
+	namespace BSGraphics
+	{
+		struct Renderer
+		{
+			struct { std::mutex lock; } rendererData;
+			struct { REX::W32::ID3D11Device* forwarder{}; REX::W32::ID3D11DeviceContext* context{}; } runtimeData;
+			static Renderer* GetSingleton();
+			auto& GetRendererData() { return rendererData; }
+			auto& GetRuntimeData() { return runtimeData; }
+		} renderer;
+		Renderer* Renderer::GetSingleton() { return &renderer; }
+	}
+}
+
+namespace SKSE::log { void warn(const char*) {} }
+namespace utils
+{
+	struct ScopedCriticalSection : std::unique_lock<std::mutex>
+	{
+		explicit ScopedCriticalSection(std::mutex* mutex) : std::unique_lock<std::mutex>(*mutex) {}
+	};
+}
+using SKEE::BodyMorphDispatch::SnapshotBinding;
+using SKEE::BodyMorphDispatch::SnapshotRecord;
+using SKEE::BodyMorphDispatch::UploadSizeMatches;
+
+std::mutex g_bodyMorphSnapshotMutex;
+constexpr auto kShapeBindingKey = "SKEE_BODY_MORPH_LAYOUT_V2";
+bool HasValidExtraData(RE::BSGeometry&) { return true; }
+std::optional<SnapshotRecord> ReadShapeBinding(const RE::NiBinaryExtraData*) { return std::nullopt; }
+
+// PRODUCTION_UPLOAD_HELPERS
+
+class NIOVTaskUpdateSkinPartition
+{
+public:
+	NIOVTaskUpdateSkinPartition(RE::BSGeometry*, RE::NiSkinInstance*, RE::NiSkinPartition*, RE::NiBinaryExtraData*,
+		RE::NiSkinPartition*, SnapshotBinding, std::uint64_t, bool, bool);
+	NIOVTaskUpdateSkinPartition(RE::NiSkinInstance*, RE::NiSkinPartition*);
+	void Run();
+
+private:
+	RE::NiPointer<RE::BSGeometry> m_geometry;
+	RE::NiPointer<RE::NiBinaryExtraData> m_binding;
+	RE::NiPointer<RE::NiSkinPartition> m_sourcePartition, m_partition;
+	RE::NiPointer<RE::NiSkinInstance> m_skinInstance;
+	SnapshotBinding m_prepared;
+	std::uint64_t m_request;
+	bool m_copyGPU, m_rebindDynamic;
+};
+
+// PRODUCTION_UPLOAD_TASK
+
+int main(int argc, char** argv)
+{
+	using namespace REX::W32;
+	if (argc != 2 || (std::string_view(argv[1]) != "attached" && std::string_view(argv[1]) != "clone")) {
+		return 2;
+	}
+	const bool useClone = std::string_view(argv[1]) == "clone";
+	for (const bool fail : { true, false }) {
+		ID3D11Device device;
+		device.failCreate = fail ? 2 : 0;
+		ID3D11DeviceContext context;
+		context.failMap = fail;
+		RE::BSGraphics::renderer.runtimeData = { &device, &context };
+
+		ID3D11Buffer first{ { D3D11_USAGE_DEFAULT, 0, D3D11_BIND_VERTEX_BUFFER, 0, 0, 1 }, 10 };
+		ID3D11Buffer second{ { D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 1 }, 20 };
+		const std::uint8_t firstVertex = 11, secondVertex = 21;
+		RE::ShapeBuffer attachedFirst{ {}, &firstVertex, &first };
+		RE::ShapeBuffer attachedSecond{ {}, &secondVertex, &second };
+		RE::ShapeBuffer cloneFirst = attachedFirst;
+		RE::ShapeBuffer cloneSecond = attachedSecond;
+		RE::NiSkinPartition attached{ 1, 2, { { {}, &attachedFirst }, { {}, &attachedSecond } } };
+		RE::NiSkinPartition clone{ 1, 2, { { {}, &cloneFirst }, { {}, &cloneSecond } } };
+		RE::NiSkinInstance skin{ { &attached }, {} };
+		auto* candidate = useClone ? &clone : &attached;
+
+		NIOVTaskUpdateSkinPartition update(&skin, candidate);
+		update.Run();
+
+		if (first.value != 10 || second.value != 20) {
+			return 7;
+		}
+		assert(context.writes == 0 && device.attempts == 2);
+		if (fail) {
+			assert(device.buffers.size() == 1 && device.buffers[0]->value == 11);
+			assert(skin.skinPartition.get() == &attached);
+			assert(attachedFirst.vertexBuffer == &first && attachedSecond.vertexBuffer == &second);
+			assert(cloneFirst.vertexBuffer == &first && cloneSecond.vertexBuffer == &second);
+		} else {
+			assert(device.buffers.size() == 2);
+			assert(skin.skinPartition.get() == candidate);
+			assert(candidate->partitions[0].buffData->vertexBuffer->value == firstVertex);
+			assert(candidate->partitions[1].buffData->vertexBuffer->value == secondVertex);
+			assert(candidate->partitions[0].buffData->vertexBuffer != &first);
+			assert(candidate->partitions[1].buffData->vertexBuffer != &second);
+		}
+	}
+}
